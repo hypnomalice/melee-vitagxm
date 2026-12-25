@@ -40,19 +40,29 @@ typedef enum MeleeVitaPadAction {
 static inline void melee_vita_pad_mapping_defaults(
     uint8_t mapping[MELEE_VITA_BUTTON_COUNT])
 {
+    /* Ergonomic PS Vita Melee defaults:
+     *   Cross    -> A (Attack)
+     *   Square   -> B (Special, left of A like GameCube)
+     *   Circle   -> X (Jump, right of A like GameCube)
+     *   Triangle -> Y (Jump, top of A like GameCube)
+     *   L        -> Z (Grab on press + Light Shield on hold)
+     *   R        -> R (Hard Shield / Air Dodge / Tech)
+     *   Select   -> L (Secondary Shield / Menu L-trigger)
+     *   Start    -> Start
+     */
     static const uint8_t defaults[MELEE_VITA_BUTTON_COUNT] = {
-        MELEE_VITA_ACTION_A,
-        MELEE_VITA_ACTION_B,
-        MELEE_VITA_ACTION_X,
-        MELEE_VITA_ACTION_Y,
-        MELEE_VITA_ACTION_L,
-        MELEE_VITA_ACTION_R,
-        MELEE_VITA_ACTION_Z,
-        MELEE_VITA_ACTION_START,
-        MELEE_VITA_ACTION_UNBOUND,
-        MELEE_VITA_ACTION_UNBOUND,
-        MELEE_VITA_ACTION_UNBOUND,
-        MELEE_VITA_ACTION_UNBOUND,
+        MELEE_VITA_ACTION_A,       /* CROSS    */
+        MELEE_VITA_ACTION_X,       /* CIRCLE   */
+        MELEE_VITA_ACTION_B,       /* SQUARE   */
+        MELEE_VITA_ACTION_Y,       /* TRIANGLE */
+        MELEE_VITA_ACTION_Z,       /* L        */
+        MELEE_VITA_ACTION_R,       /* R        */
+        MELEE_VITA_ACTION_L,       /* SELECT   */
+        MELEE_VITA_ACTION_START,   /* START    */
+        MELEE_VITA_ACTION_UNBOUND, /* L2       */
+        MELEE_VITA_ACTION_UNBOUND, /* R2       */
+        MELEE_VITA_ACTION_UNBOUND, /* L3       */
+        MELEE_VITA_ACTION_UNBOUND, /* R3       */
     };
     int i;
     for (i = 0; i < MELEE_VITA_BUTTON_COUNT; ++i)

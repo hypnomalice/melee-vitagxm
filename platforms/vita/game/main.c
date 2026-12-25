@@ -7,6 +7,7 @@
 #endif
 
 #include <psp2/kernel/processmgr.h>
+#include <psp2/power.h>
 
 #include <stdio.h>
 
@@ -27,6 +28,13 @@ int main(void)
 #endif
     int result;
     melee_vita_log_info("Melee Vita full boot: process entered");
+
+    /* Lock user-mode maximum Vita clocks (444 ARM / 222 Bus / 222 GPU / 166 Xbar)
+     * so Melee does not run throttled at 333/111 MHz without external plugins. */
+    scePowerSetArmClockFrequency(444);
+    scePowerSetBusClockFrequency(222);
+    scePowerSetGpuClockFrequency(222);
+    scePowerSetGpuXbarClockFrequency(166);
 
     result = melee_vita_platform_init();
     if (result < 0) {

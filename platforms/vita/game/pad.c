@@ -3,6 +3,7 @@
 #include <dolphin/pad.h>
 
 #include "pad_vita.h"
+#include "pad_stick.h"
 #include "../vita_log.h"
 
 #include <psp2/ctrl.h>
@@ -12,8 +13,8 @@
 #include <stdio.h>
 #include <string.h>
 
-#define VITA_PAD_CONFIG_PATH "ux0:data/melee/control-settings.bin"
-#define VITA_PAD_CONFIG_TEMP_PATH "ux0:data/melee/control-settings.tmp"
+#define VITA_PAD_CONFIG_PATH "ux0:data/melee/control-settings-vitagxm.bin"
+#define VITA_PAD_CONFIG_TEMP_PATH "ux0:data/melee/control-settings-vitagxm.tmp"
 #define VITA_PAD_CONFIG_MAGIC 0x31435056u
 #define VITA_PAD_CONFIG_VERSION 2u
 #define VITA_PAD_CONFIG_VERSION_LEGACY 1u
@@ -136,18 +137,6 @@ static void pad_config_save(void)
     }
 }
 
-static s8 stick_axis(u8 value)
-{
-    int converted = (int) value - 128;
-    return (s8) (converted < -127 ? -127 : converted);
-}
-
-static s8 stick_axis_inverted(u8 value)
-{
-    int converted = 128 - (int) value;
-    return (s8) (converted > 127 ? 127 : converted);
-}
-
 static void update_touch(void)
 {
     SceTouchData touch;
@@ -209,18 +198,12 @@ BOOL PADInit(void)
 static void fill_status(PADStatus* status, const SceCtrlData* vita, const SceCtrlData* analog)
 {
     int i;
+    const SceCtrlData* stick_src = (analog != NULL) ? analog : vita;
     status->err = PAD_ERR_NONE;
-    if (analog != NULL) {
-        status->stickX = stick_axis(analog->lx);
-        status->stickY = stick_axis_inverted(analog->ly);
-        status->substickX = stick_axis(analog->rx);
-        status->substickY = stick_axis_inverted(analog->ry);
-    } else {
-        status->stickX = stick_axis(vita->lx);
-        status->stickY = stick_axis_inverted(vita->ly);
-        status->substickX = stick_axis(vita->rx);
-        status->substickY = stick_axis_inverted(vita->ry);
-    }
+    melee_vita_calibrate_stick(
+        stick_src->lx, stick_src->ly, &status->stickX, &status->stickY, false);
+    melee_vita_calibrate_stick(
+        stick_src->rx, stick_src->ry, &status->substickX, &status->substickY, true);
 
     if (vita->buttons & SCE_CTRL_LEFT) status->button |= PAD_BUTTON_LEFT;
     if (vita->buttons & SCE_CTRL_RIGHT) status->button |= PAD_BUTTON_RIGHT;
@@ -392,8 +375,25 @@ void melee_vita_pad_reset_mapping(void)
 
 BOOL PADReset(u32 mask) { (void) mask; return TRUE; }
 BOOL PADRecalibrate(u32 mask) { (void) mask; return TRUE; }
-void PADClamp(PADStatus* status) { (void) status; }
-void PADClampCircle(PADStatus* status) { (void) status; }
+void PADClamp(PADStatus* status)
+{
+    int i;
+    if (status == NULL)
+        return;
+    for (i = 0; i < PAD_MAX_CONTROLLERS; ++i) {
+        if (status[i].err != PAD_ERR_NONE)
+            continue;
+        melee_vita_clamp_circle_axis(&status[i].stickX, &status[i].stickY,
+                                     MELEE_VITA_STICK_GC_RADIUS);
+        melee_vita_clamp_circle_axis(&status[i].substickX, &status[i].substickY,
+                                     MELEE_VITA_STICK_GC_RADIUS);
+    }
+}
+
+void PADClampCircle(PADStatus* status)
+{
+    PADClamp(status);
+}
 void PADControlMotor(u32 channel, u32 command) { (void) channel; (void) command; }
 void PADSetSpec(u32 spec) { (void) spec; }
 void PADSetAnalogMode(u32 mode) { (void) mode; }
