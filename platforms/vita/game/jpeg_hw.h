@@ -1,7 +1,7 @@
 #ifndef MELEE_VITA_OPENING_JPEG_HW_H
 #define MELEE_VITA_OPENING_JPEG_HW_H
 
-#include <vita2d.h>
+#include "vgxm_bridge.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -74,12 +74,12 @@ struct melee_vita_opening_jpeg_hw* melee_vita_opening_jpeg_hw_create(
 
 /*
  * Decodes one already-bridged JPEG and performs the hardware YCbCr-to-RGBA
- * conversion directly into an inactive Vita2D A8B8G8R8 texture.
+ * conversion directly into an inactive VitaGXM A8B8G8R8 texture.
  */
 int melee_vita_opening_jpeg_hw_decode(
     struct melee_vita_opening_jpeg_hw* decoder,
     const void* standard_jpeg, size_t standard_jpeg_size,
-    vita2d_texture* target,
+    MeleeVitaTexture* target,
     struct melee_vita_opening_jpeg_hw_timing* timing_out,
     struct melee_vita_opening_jpeg_hw_error* error_out);
 

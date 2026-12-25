@@ -19,9 +19,9 @@
  * cardinals cleanly hit (+/-80, 0), and 45-degree diagonals hit (~+/-57, +/-57).
  */
 #define MELEE_VITA_STICK_GC_RADIUS 80.0f
-#define MELEE_VITA_STICK_OUTER_RADIUS 118.0f
-#define MELEE_VITA_MAIN_STICK_DEADZONE 14.0f
-#define MELEE_VITA_C_STICK_DEADZONE 18.0f
+#define MELEE_VITA_STICK_OUTER_RADIUS 110.0f
+#define MELEE_VITA_MAIN_STICK_DEADZONE 10.0f
+#define MELEE_VITA_C_STICK_DEADZONE 14.0f
 
 static inline void melee_vita_calibrate_stick(uint8_t raw_x,
                                               uint8_t raw_y,
@@ -35,7 +35,6 @@ static inline void melee_vita_calibrate_stick(uint8_t raw_x,
                                : MELEE_VITA_MAIN_STICK_DEADZONE;
     const float r = sqrtf(dx * dx + dy * dy);
     float t;
-    float shaped;
     float scale;
     int gx;
     int gy;
@@ -50,11 +49,11 @@ static inline void melee_vita_calibrate_stick(uint8_t raw_x,
     if (t > 1.0f)
         t = 1.0f;
 
-    /* Mild tilt-widening curve on main stick for Vita's short physical throw,
-     * while reaching full 1.0 cleanly at the rim for dashes/smashes/wavedashes.
-     * C-stick stays linear for crisp immediate aerials and smashes. */
-    shaped = is_cstick ? t : (0.85f * t + 0.15f * t * t);
-    scale = (shaped * MELEE_VITA_STICK_GC_RADIUS) / r;
+    /* Pure 1:1 linear response matching GameCube hardware: Melee already
+     * applies its own ~0.2875 action deadzone and 0.80 dash/smash threshold,
+     * so a nonlinear curve or heavy deadzone makes Vita's short stick feel
+     * sluggish compared to a GameCube controller. */
+    scale = (t * MELEE_VITA_STICK_GC_RADIUS) / r;
 
     gx = (int) lroundf(dx * scale);
     gy = (int) lroundf(dy * scale);

@@ -29,7 +29,7 @@ static void test_stick_calibration(void)
     /* Resting center + Vita drift inside deadzone must snap to (0, 0). */
     melee_vita_calibrate_stick(128, 128, &x, &y, false);
     assert(x == 0 && y == 0);
-    melee_vita_calibrate_stick(138, 120, &x, &y, false);
+    melee_vita_calibrate_stick(134, 122, &x, &y, false);
     assert(x == 0 && y == 0);
     /* Full right cardinal must reach GameCube +80 cleanly. */
     melee_vita_calibrate_stick(255, 128, &x, &y, false);
@@ -41,10 +41,10 @@ static void test_stick_calibration(void)
     melee_vita_calibrate_stick(255, 0, &x, &y, false);
     assert(x >= 55 && x <= 58 && y >= 55 && y <= 58);
     /* Half-throw tilt must stay in Melee's tilt range (below 0.80 dash = 64). */
-    melee_vita_calibrate_stick(128 + 64, 128, &x, &y, false);
-    assert(x > 25 && x < 55 && y == 0);
+    melee_vita_calibrate_stick(128 + 60, 128, &x, &y, false);
+    assert(x >= 36 && x <= 44 && y == 0);
     /* C-stick slightly off center must reset to 0 cleanly. */
-    melee_vita_calibrate_stick(128 + 15, 128, &x, &y, true);
+    melee_vita_calibrate_stick(128 + 12, 128, &x, &y, true);
     assert(x == 0 && y == 0);
 }
 

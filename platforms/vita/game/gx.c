@@ -18,7 +18,7 @@
 #include "profiler_live.h"
 #include <psp2/kernel/processmgr.h>
 #include "gxm_game.h"
-#include <vita2d.h>
+#include "vgxm_bridge.h"
 #include "display_list_memo.h"
 #include "gx_render.h"
 #include "point_sprite.h"
@@ -4074,7 +4074,7 @@ static void copy_tex_impl(void* destination, GXBool clear);
  * else happened to be on screen. */
 void melee_vita_gx_begin_shadow(void* key, u32 width, u32 height)
 {
-    struct vita2d_texture* target;
+    struct MeleeVitaTexture* target;
     if (key == NULL || width == 0u || height == 0u || width > 1024u || height > 1024u) return;
     melee_vita_gxm_require_full_resolution(
         MELEE_VITA_NATIVE_REASON_SHADOW);
@@ -4118,7 +4118,7 @@ static void copy_tex_impl(void* destination, GXBool clear)
     }
     u32 dst_w, dst_h;
     bool target_created;
-    struct vita2d_texture* target;
+    struct MeleeVitaTexture* target;
     if (destination == NULL || s_tex_copy_dst.width == 0 || s_tex_copy_dst.height == 0) return;
     dst_w = s_tex_copy_dst.width;
     dst_h = s_tex_copy_dst.height;

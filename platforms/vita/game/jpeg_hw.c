@@ -296,7 +296,7 @@ struct melee_vita_opening_jpeg_hw* melee_vita_opening_jpeg_hw_create(
 int melee_vita_opening_jpeg_hw_decode(
     struct melee_vita_opening_jpeg_hw* decoder,
     const void* standard_jpeg, size_t standard_jpeg_size,
-    vita2d_texture* target,
+    MeleeVitaTexture* target,
     struct melee_vita_opening_jpeg_hw_timing* timing_out,
     struct melee_vita_opening_jpeg_hw_error* error_out)
 {
@@ -314,20 +314,20 @@ int melee_vita_opening_jpeg_hw_decode(
         return 0;
     }
 
-    if (vita2d_texture_get_format(target) !=
+    if (sceGxmTextureGetFormat(&target->gxm_tex) !=
         SCE_GXM_TEXTURE_FORMAT_A8B8G8R8) {
         set_error(error_out, MELEE_VITA_OPENING_JPEG_HW_STAGE_TEXTURE,
                   MELEE_VITA_OPENING_JPEG_HW_ERROR_TEXTURE_FORMAT);
         return 0;
     }
-    const uint32_t texture_width = vita2d_texture_get_width(target);
-    const uint32_t texture_height = vita2d_texture_get_height(target);
-    const uint32_t texture_stride = vita2d_texture_get_stride(target);
+    const uint32_t texture_width = melee_vgxm_texture_width(target);
+    const uint32_t texture_height = melee_vgxm_texture_height(target);
+    const uint32_t texture_stride = melee_vgxm_texture_stride(target);
     if (texture_width < decoder->decoded_width ||
         texture_height < decoder->decoded_height ||
         texture_stride == 0u || (texture_stride & 3u) != 0u ||
         texture_stride / 4u > INT32_MAX ||
-        vita2d_texture_get_datap(target) == NULL) {
+        melee_vgxm_texture_data(target) == NULL) {
         set_error(error_out, MELEE_VITA_OPENING_JPEG_HW_STAGE_TEXTURE,
                   MELEE_VITA_OPENING_JPEG_HW_ERROR_TEXTURE_SIZE);
         return 0;
@@ -368,7 +368,7 @@ int melee_vita_opening_jpeg_hw_decode(
 
     started = sceKernelGetProcessTimeWide();
     const int csc_result = sceJpegMJpegCsc(
-        vita2d_texture_get_datap(target), decoder->yuv, decoded,
+        melee_vgxm_texture_data(target), decoder->yuv, decoded,
         (int32_t) texture_pitch_pixels, JPEG_PIXEL_RGBA8888,
         (int32_t) (decoder->color_space & JPEG_SAMPLING_MASK));
     timing.csc_us = sceKernelGetProcessTimeWide() - started;

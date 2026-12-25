@@ -13,7 +13,7 @@
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/gxm.h>
 #include <turbojpeg.h>
-#include <vita2d.h>
+#include "vgxm_bridge.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -69,7 +69,7 @@ struct movie_packet {
 };
 
 struct movie_texture {
-    vita2d_texture* texture;
+    MeleeVitaTexture* texture;
     volatile int state;
     volatile uint32_t frame;
     uint32_t width;
@@ -412,8 +412,8 @@ static void hw_selftest(struct melee_vita_opening_movie* movie,
                       TJPF_RGBA, TJFLAG_FASTUPSAMPLE) != 0)
         return;
 
-    const unsigned char* hw = vita2d_texture_get_datap(target->texture);
-    const uint32_t stride = vita2d_texture_get_stride(target->texture);
+    const unsigned char* hw = melee_vgxm_texture_data(target->texture);
+    const uint32_t stride = melee_vgxm_texture_stride(target->texture);
     uint64_t diff = 0u;
     uint64_t luma = 0u;
     uint32_t samples = 0u;
@@ -539,8 +539,8 @@ static int decode_thread(SceSize argument_size, void* argument)
         if (!ok) {
             ok = decode_software(
                 movie, jpeg, jpeg_size,
-                vita2d_texture_get_datap(target->texture),
-                (int) vita2d_texture_get_stride(target->texture),
+                melee_vgxm_texture_data(target->texture),
+                (int) melee_vgxm_texture_stride(target->texture),
                 &target->width, &target->height);
         }
         movie->decode_us += sceKernelGetProcessTimeWide() - started;
@@ -654,7 +654,7 @@ static void present_due_frame(struct melee_vita_opening_movie* movie,
          * scenes.  Wait for those to finish before handing the memory back
          * to the decoder. */
         melee_vita_gxm_wait_idle();
-        vita2d_wait_rendering_done();
+        melee_vgxm_wait_idle();
         for (int i = 0; i < TEXTURE_COUNT; ++i) {
             if (__atomic_load_n(&movie->textures[i].state, __ATOMIC_ACQUIRE) ==
                 TEXTURE_RETIRED)
@@ -783,14 +783,12 @@ struct melee_vita_opening_movie* melee_vita_opening_movie_load_asset(
     bool textures_ok = true;
     for (int i = 0; i < TEXTURE_COUNT; ++i) {
         movie->textures[i].texture =
-            vita2d_create_empty_texture(movie->width, movie->height);
+            melee_vgxm_texture_create(movie->width, movie->height);
         if (movie->textures[i].texture == NULL) {
             textures_ok = false;
             continue;
         }
-        vita2d_texture_set_filters(movie->textures[i].texture,
-                                   SCE_GXM_TEXTURE_FILTER_LINEAR,
-                                   SCE_GXM_TEXTURE_FILTER_LINEAR);
+        melee_vgxm_texture_set_filters(movie->textures[i].texture, 1, 1);
     }
     if (movie->standard_jpeg == NULL || movie->packet_memory == NULL ||
         movie->chunk == NULL || movie->disc_fd < 0 ||
@@ -1014,10 +1012,10 @@ void melee_vita_opening_movie_free(struct melee_vita_opening_movie* movie)
     }
     melee_vita_opening_jpeg_hw_destroy(movie->hw);
     melee_vita_gxm_wait_idle();
-    vita2d_wait_rendering_done();
+    melee_vgxm_wait_idle();
     for (int i = 0; i < TEXTURE_COUNT; ++i) {
         if (movie->textures[i].texture != NULL)
-            vita2d_free_texture(movie->textures[i].texture);
+            melee_vgxm_texture_destroy(movie->textures[i].texture);
     }
     if (movie->disc_fd >= 0) sceIoClose(movie->disc_fd);
     free(movie->selftest_rgba);

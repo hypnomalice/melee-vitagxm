@@ -14,7 +14,7 @@
 #include <psp2/io/stat.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/sysmem.h>
-#include <vita2d.h>
+#include "vgxm_bridge.h"
 #include <vitashark.h>
 
 #include <stdarg.h>
@@ -57,20 +57,21 @@ _Static_assert(
         MELEE_VITA_GPU_BUMP_TANGENT_OFFSET,
     "bump tangent offset changed");
 
-vita2d_texture* melee_vita_gxm_texture(const MeleeVitaTextureSource* source);
+MeleeVitaTexture* melee_vita_gxm_texture(const MeleeVitaTextureSource* source);
 
 typedef struct GxrProgram {
     u64 hash;
     GxrShaderKey key;
     SceGxmShaderPatcherId id;
     const SceGxmProgram* program;
-    const SceGxmProgramParameter* registers[4];
-    const SceGxmProgramParameter* konst[4];
-    const SceGxmProgramParameter* alpha_ref[2];
-    const SceGxmProgramParameter* z_bias;
-    const SceGxmProgramParameter* fog_color;
-    const SceGxmProgramParameter* fog_params;
-    const SceGxmProgramParameter* ind_mtx[2];
+    MeleeVgxmUniform registers[4];
+    MeleeVgxmUniform konst[4];
+    MeleeVgxmUniform alpha_ref[2];
+    MeleeVgxmUniform z_bias;
+    MeleeVgxmUniform fog_color;
+    MeleeVgxmUniform fog_params;
+    MeleeVgxmUniform ind_mtx[2];
+    bool has_uniforms;
     bool failed;
     bool blocked;
     struct GxrFragment* fragments;
@@ -86,6 +87,7 @@ typedef struct GxrFragment {
 
 static bool s_ready;
 static bool s_failed;
+static bool s_shark_available;
 static SceGxmShaderPatcherId s_vertex_id;
 static const SceGxmProgram* s_vertex_gxp;
 static SceGxmVertexProgram* s_vertex_program;
@@ -95,11 +97,11 @@ static SceGxmFragmentProgram* s_depth_copy_fragment;
 static SceGxmShaderPatcherId s_color_copy_id;
 static const SceGxmProgram* s_color_copy_gxp;
 static SceGxmFragmentProgram* s_color_copy_fragment;
-static const SceGxmProgramParameter* s_point_size_param;
+static MeleeVgxmUniform s_point_size_param;
 static GxrProgram* s_programs[GXR_PROGRAM_BUCKETS];
 static u16* s_indices;
 static SceUID s_index_block = -1;
-static vita2d_texture* s_white;
+static MeleeVitaTexture* s_white;
 static bool arena_init(void);
 
 static struct {
@@ -822,7 +824,8 @@ static const SceGxmProgram* obtain_program(const char* source, bool vertex,
         ++s_stats.cache_loaded;
         return cached;
     }
-    if (!gxr_shader_compile_policy_allow(
+    if (!s_shark_available ||
+        !gxr_shader_compile_policy_allow(
             &s_compile_policy, GXR_SHADER_COMPILER_NORMAL)) {
         const u32 blocked =
             gxr_shader_compile_policy_blocked(&s_compile_policy);
@@ -935,7 +938,8 @@ static void store_bump_cached(
 static const SceGxmProgram* compile_bump_program(
     const char* source, u64 hash)
 {
-    if (!gxr_shader_compile_policy_allow(
+    if (!s_shark_available ||
+        !gxr_shader_compile_policy_allow(
             &s_compile_policy, GXR_SHADER_COMPILER_BUMP)) {
         const u32 blocked =
             gxr_shader_compile_policy_blocked(&s_compile_policy);
@@ -1050,8 +1054,8 @@ static SceGxmShaderPatcher* gxr_patcher(void)
     vertex_usse = usse_alloc(GXR_PATCHER_VERTEX_USSE, &vertex_uid, &vertex_offset, 0);
     fragment_usse = usse_alloc(GXR_PATCHER_FRAGMENT_USSE, &fragment_uid, &fragment_offset, 1);
     if (buffer == NULL || vertex_usse == NULL || fragment_usse == NULL) {
-        melee_vita_log_info("[GXR] patcher memory unavailable; using vita2d's");
-        return vita2d_get_shader_patcher();
+        melee_vita_log_info("[GXR] patcher memory unavailable; using VitaGXM's");
+        return melee_vgxm_get_patcher();
     }
     memset(&params, 0, sizeof(params));
     params.hostAllocCallback = patcher_alloc;
@@ -1065,9 +1069,9 @@ static SceGxmShaderPatcher* gxr_patcher(void)
     params.fragmentUsseMemSize = GXR_PATCHER_FRAGMENT_USSE;
     params.fragmentUsseOffset = fragment_offset;
     if (sceGxmShaderPatcherCreate(&params, &s_patcher) < 0 || s_patcher == NULL) {
-        melee_vita_log_info("[GXR] patcher creation failed; using vita2d's");
+        melee_vita_log_info("[GXR] patcher creation failed; using VitaGXM's");
         s_patcher = NULL;
-        return vita2d_get_shader_patcher();
+        return melee_vgxm_get_patcher();
     }
     melee_vita_log_info("[GXR] shader patcher: %u KiB buffer, %u KiB vertex USSE, %u KiB fragment USSE",
                         GXR_PATCHER_BUFFER / 1024u, GXR_PATCHER_VERTEX_USSE / 1024u,
@@ -1080,14 +1084,17 @@ int gxr_init(void)
     if (s_ready || s_failed) return s_ready ? 0 : -1;
     s_failed = true;
     gxr_shader_compile_policy_init(&s_compile_policy, true);
-    if (shark_init(NULL) < 0) {
-        melee_vita_log_info("[GXR] shark_init failed (libshacccg.suprx missing?)");
-        return -1;
-    }
+    s_shark_available = (shark_init(NULL) >= 0);
+    if (!s_shark_available) {
+        melee_vita_log_info(
+            "[GXR] libshacccg.suprx unavailable; running precompiled warm5.bin shader cache");
+        gxr_shader_compile_policy_set(&s_compile_policy, false);
+    } else {
 #ifndef MELEE_VITA_RELEASE
-    shark_install_log_cb(shark_log);
+        shark_install_log_cb(shark_log);
 #endif
-    shark_set_warnings_level(SHARK_WARN_SILENT);
+        shark_set_warnings_level(SHARK_WARN_SILENT);
+    }
     sceIoMkdir("ux0:data/melee", 0777);
     sceIoMkdir(GXR_CACHE_DIR, 0777);
     load_warm_cache();
@@ -1130,7 +1137,7 @@ int gxr_init(void)
         melee_vita_log_info("[GXR] vertex program patch failed");
         return -1;
     }
-    s_point_size_param = sceGxmProgramFindParameterByName(s_vertex_gxp, "uPointSize");
+    s_point_size_param = melee_vgxm_resolve_uniform(s_vertex_gxp, "uPointSize");
 
     {
         const u64 depth_copy_hash =
@@ -1176,9 +1183,9 @@ int gxr_init(void)
 
     if (!arena_init()) melee_vita_log_info("[GXR] geometry arena unavailable");
 
-    s_white = vita2d_create_empty_texture(1, 1);
+    s_white = melee_vgxm_texture_create(1, 1);
     if (s_white != NULL)
-        *(u32*) vita2d_texture_get_datap(s_white) = 0xffffffffu;
+        *(u32*) melee_vgxm_texture_data(s_white) = 0xffffffffu;
 
     s_ready = true;
     s_failed = false;
@@ -1194,10 +1201,11 @@ bool gxr_available(void) { return s_ready; }
 
 void gxr_set_runtime_shader_compilation_enabled(bool enabled)
 {
-    gxr_shader_compile_policy_set(&s_compile_policy, enabled);
+    const bool effective = enabled && s_shark_available;
+    gxr_shader_compile_policy_set(&s_compile_policy, effective);
     melee_vita_log_info(
         "[GXR] runtime shader compilation %s",
-        enabled ? "enabled" : "sealed");
+        effective ? "enabled" : "sealed");
 }
 
 bool gxr_runtime_shader_compilation_enabled(void)
@@ -1281,21 +1289,26 @@ static GxrProgram* find_program(const GxrShaderKey* key)
     s_stats.register_us += sceKernelGetProcessTimeWide() - register_started;
     static const char* reg_names[] = { "uPrev", "uReg0", "uReg1", "uReg2" };
     static const char* k_names[] = { "uK0", "uK1", "uK2", "uK3" };
+    p->has_uniforms = false;
     for (u32 i = 0; i < 4u; ++i) {
-        p->registers[i] = sceGxmProgramFindParameterByName(p->program, reg_names[i]);
-        p->konst[i] = sceGxmProgramFindParameterByName(p->program, k_names[i]);
+        p->registers[i] = melee_vgxm_resolve_uniform(p->program, reg_names[i]);
+        p->konst[i] = melee_vgxm_resolve_uniform(p->program, k_names[i]);
+        if (p->registers[i].param != NULL || p->konst[i].param != NULL)
+            p->has_uniforms = true;
     }
-    p->alpha_ref[0] =
-        sceGxmProgramFindParameterByName(p->program, "uAlphaRef0");
-    p->alpha_ref[1] =
-        sceGxmProgramFindParameterByName(p->program, "uAlphaRef1");
-    p->z_bias = sceGxmProgramFindParameterByName(p->program, "uZBias");
-    p->fog_color =
-        sceGxmProgramFindParameterByName(p->program, "uFogColor");
-    p->fog_params =
-        sceGxmProgramFindParameterByName(p->program, "uFogParams");
-    p->ind_mtx[0] = sceGxmProgramFindParameterByName(p->program, "uIndMtx0");
-    p->ind_mtx[1] = sceGxmProgramFindParameterByName(p->program, "uIndMtx1");
+    p->alpha_ref[0] = melee_vgxm_resolve_uniform(p->program, "uAlphaRef0");
+    p->alpha_ref[1] = melee_vgxm_resolve_uniform(p->program, "uAlphaRef1");
+    p->z_bias = melee_vgxm_resolve_uniform(p->program, "uZBias");
+    p->fog_color = melee_vgxm_resolve_uniform(p->program, "uFogColor");
+    p->fog_params = melee_vgxm_resolve_uniform(p->program, "uFogParams");
+    p->ind_mtx[0] = melee_vgxm_resolve_uniform(p->program, "uIndMtx0");
+    p->ind_mtx[1] = melee_vgxm_resolve_uniform(p->program, "uIndMtx1");
+    if (p->alpha_ref[0].param != NULL || p->alpha_ref[1].param != NULL ||
+        p->z_bias.param != NULL || p->fog_color.param != NULL ||
+        p->fog_params.param != NULL || p->ind_mtx[0].param != NULL ||
+        p->ind_mtx[1].param != NULL) {
+        p->has_uniforms = true;
+    }
     return p;
 }
 
@@ -1415,7 +1428,7 @@ typedef struct RqDraw {
     const struct GxrProgram* program;
     const struct GxrVtxProgram* vp;
     const struct GxrBumpVtxProgram* bump_vp;
-    vita2d_texture* textures[GXR_MAX_TEXMAPS];
+    MeleeVitaTexture* textures[GXR_MAX_TEXMAPS];
     const void* vertices;
     const u16* indices;
     u32 count;
@@ -1542,13 +1555,13 @@ u32 g_melee_vita_texture_memo_epoch = 1u;
 static struct {
     u32 epoch;
     MeleeVitaTextureSource source;
-    vita2d_texture* texture;
+    MeleeVitaTexture* texture;
 } s_texture_memo[GXR_MAX_TEXMAPS];
 
-static vita2d_texture* resolve_texture_memo(u32 map,
-                                            const MeleeVitaTextureSource* source)
+static MeleeVitaTexture* resolve_texture_memo(u32 map,
+                                              const MeleeVitaTextureSource* source)
 {
-    vita2d_texture* texture;
+    MeleeVitaTexture* texture;
     if (s_texture_memo[map].epoch == g_melee_vita_texture_memo_epoch &&
         memcmp(&s_texture_memo[map].source, source, sizeof(*source)) == 0)
         return s_texture_memo[map].texture;
@@ -1575,7 +1588,7 @@ static void resolve_textures(const GxrDraw* draw, RqDraw* d)
             }
         }
         if (!used) continue;
-        vita2d_texture* texture = draw->texture_valid[map]
+        MeleeVitaTexture* texture = draw->texture_valid[map]
             ? resolve_texture_memo(map, &draw->textures[map]) : NULL;
         if (texture == NULL) {
             static u32 logged;
@@ -1658,8 +1671,8 @@ typedef struct GxrVtxProgram {
     SceGxmShaderPatcherId id;
     const SceGxmProgram* program;
     SceGxmVertexProgram* vertex;
-    const SceGxmProgramParameter* u_pos, *u_nrm, *u_proj, *u_tex, *u_post,
-        *u_light, *u_mat, *u_amb, *u_point;
+    MeleeVgxmUniform u_pos, u_nrm, u_proj, u_tex, u_post,
+        u_light, u_mat, u_amb, u_point;
     u32 logged;
     struct GxrVtxProgram* next;
 } GxrVtxProgram;
@@ -1672,8 +1685,8 @@ typedef struct GxrBumpVtxProgram {
     SceGxmShaderPatcherId id;
     const SceGxmProgram* program;
     SceGxmVertexProgram* vertex;
-    const SceGxmProgramParameter* u_pos, *u_nrm, *u_proj, *u_tex, *u_post,
-        *u_light, *u_mat, *u_amb;
+    MeleeVgxmUniform u_pos, u_nrm, u_proj, u_tex, u_post,
+        u_light, u_mat, u_amb;
     struct GxrBumpVtxProgram* next;
 } GxrBumpVtxProgram;
 
@@ -2066,15 +2079,15 @@ static GxrVtxProgram* find_vertex_program_kind(const GxrVtxKey* key,
         return p;
     }
     s_stats.vertex_patch_us += sceKernelGetProcessTimeWide() - patch_started;
-    p->u_pos = sceGxmProgramFindParameterByName(p->program, "uPos");
-    p->u_nrm = sceGxmProgramFindParameterByName(p->program, "uNrm");
-    p->u_proj = sceGxmProgramFindParameterByName(p->program, "uProj");
-    p->u_tex = sceGxmProgramFindParameterByName(p->program, "uTex");
-    p->u_post = sceGxmProgramFindParameterByName(p->program, "uPost");
-    p->u_light = sceGxmProgramFindParameterByName(p->program, "uLight");
-    p->u_mat = sceGxmProgramFindParameterByName(p->program, "uMat");
-    p->u_amb = sceGxmProgramFindParameterByName(p->program, "uAmb");
-    p->u_point = sceGxmProgramFindParameterByName(p->program, "uPoint");
+    p->u_pos = melee_vgxm_resolve_uniform(p->program, "uPos");
+    p->u_nrm = melee_vgxm_resolve_uniform(p->program, "uNrm");
+    p->u_proj = melee_vgxm_resolve_uniform(p->program, "uProj");
+    p->u_tex = melee_vgxm_resolve_uniform(p->program, "uTex");
+    p->u_post = melee_vgxm_resolve_uniform(p->program, "uPost");
+    p->u_light = melee_vgxm_resolve_uniform(p->program, "uLight");
+    p->u_mat = melee_vgxm_resolve_uniform(p->program, "uMat");
+    p->u_amb = melee_vgxm_resolve_uniform(p->program, "uAmb");
+    p->u_point = melee_vgxm_resolve_uniform(p->program, "uPoint");
     p->failed = false;
     return p;
 }
@@ -2207,16 +2220,16 @@ static GxrBumpVtxProgram* find_bump_vertex_program(
     }
     s_bump_stats.vertex_patch_us +=
         sceKernelGetProcessTimeWide() - patch_started;
-    p->u_pos = sceGxmProgramFindParameterByName(p->program, "uPos");
-    p->u_nrm = sceGxmProgramFindParameterByName(p->program, "uNrm");
-    p->u_proj = sceGxmProgramFindParameterByName(p->program, "uProj");
-    p->u_tex = sceGxmProgramFindParameterByName(p->program, "uTex");
-    p->u_post = sceGxmProgramFindParameterByName(p->program, "uPost");
-    p->u_light = sceGxmProgramFindParameterByName(p->program, "uLight");
-    p->u_mat = sceGxmProgramFindParameterByName(p->program, "uMat");
-    p->u_amb = sceGxmProgramFindParameterByName(p->program, "uAmb");
-    if (p->u_pos == NULL || p->u_nrm == NULL ||
-        p->u_proj == NULL || p->u_light == NULL) {
+    p->u_pos = melee_vgxm_resolve_uniform(p->program, "uPos");
+    p->u_nrm = melee_vgxm_resolve_uniform(p->program, "uNrm");
+    p->u_proj = melee_vgxm_resolve_uniform(p->program, "uProj");
+    p->u_tex = melee_vgxm_resolve_uniform(p->program, "uTex");
+    p->u_post = melee_vgxm_resolve_uniform(p->program, "uPost");
+    p->u_light = melee_vgxm_resolve_uniform(p->program, "uLight");
+    p->u_mat = melee_vgxm_resolve_uniform(p->program, "uMat");
+    p->u_amb = melee_vgxm_resolve_uniform(p->program, "uAmb");
+    if (p->u_pos.param == NULL || p->u_nrm.param == NULL ||
+        p->u_proj.param == NULL || p->u_light.param == NULL) {
         melee_vita_log_info(
             "[GXR/BUMP] reject missing-uniform hash=%016llx",
             (unsigned long long) hash);
@@ -2348,6 +2361,19 @@ static void set_uniform(void* buffer, const SceGxmProgramParameter* param, u32 c
         melee_vita_log_info("[GXRDBG] set %s count=%u failed %08x (array=%u comps=%u)", name, count, (unsigned) r,
                             (unsigned) sceGxmProgramParameterGetArraySize(param),
                             (unsigned) sceGxmProgramParameterGetComponentCount(param));
+}
+
+static inline void set_uniform_fast(void* buffer,
+                                    const MeleeVgxmUniform* slot,
+                                    u32 count, const f32* data,
+                                    const char* name)
+{
+    if (slot->param == NULL) return;
+    if (slot->fast_f32 && count <= slot->max_floats) {
+        memcpy((u8*) buffer + slot->offset_bytes, data, count * sizeof(f32));
+        return;
+    }
+    set_uniform(buffer, slot->param, count, data, name);
 }
 
 #ifdef MELEE_VITA_PROFILER
@@ -2503,11 +2529,13 @@ static bool gxr_draw_gpu_impl(const GxrDraw* draw, const GxrVtxKey* vkey,
 }
 
 static bool bump_uniform_fits(
-    const SceGxmProgramParameter* param, u32 components)
+    const MeleeVgxmUniform* slot, u32 components)
 {
-    if (param == NULL) return components == 0u;
-    return (u32) sceGxmProgramParameterGetArraySize(param) *
-               (u32) sceGxmProgramParameterGetComponentCount(param) >=
+    if (slot == NULL || slot->param == NULL) return components == 0u;
+    if (slot->max_floats > 0u)
+        return slot->max_floats >= components;
+    return (u32) sceGxmProgramParameterGetArraySize(slot->param) *
+               (u32) sceGxmProgramParameterGetComponentCount(slot->param) >=
            components;
 }
 
@@ -2571,14 +2599,14 @@ static bool gxr_draw_bump_now(
         }
         light_comps = top * 20u;
     }
-    if (!bump_uniform_fits(vp->u_pos, mtx_comps) ||
-        !bump_uniform_fits(vp->u_nrm, mtx_comps) ||
-        !bump_uniform_fits(vp->u_proj, 16u) ||
-        !bump_uniform_fits(vp->u_tex, vp->u_tex ? tg_comps : 0u) ||
-        !bump_uniform_fits(vp->u_post, vp->u_post ? tg_comps : 0u) ||
-        !bump_uniform_fits(vp->u_light, light_comps) ||
-        !bump_uniform_fits(vp->u_mat, vp->u_mat ? 8u : 0u) ||
-        !bump_uniform_fits(vp->u_amb, vp->u_amb ? 8u : 0u)) {
+    if (!bump_uniform_fits(&vp->u_pos, mtx_comps) ||
+        !bump_uniform_fits(&vp->u_nrm, mtx_comps) ||
+        !bump_uniform_fits(&vp->u_proj, 16u) ||
+        !bump_uniform_fits(&vp->u_tex, vp->u_tex.param ? tg_comps : 0u) ||
+        !bump_uniform_fits(&vp->u_post, vp->u_post.param ? tg_comps : 0u) ||
+        !bump_uniform_fits(&vp->u_light, light_comps) ||
+        !bump_uniform_fits(&vp->u_mat, vp->u_mat.param ? 8u : 0u) ||
+        !bump_uniform_fits(&vp->u_amb, vp->u_amb.param ? 8u : 0u)) {
         if (s_bump_stats.uniform_reject++ < 8u)
             melee_vita_log_info(
                 "[GXR/BUMP] reject uniform-capacity hash=%016llx "
@@ -2928,7 +2956,7 @@ static void exec_draw(const void* payload)
 {
     const RqDraw* d = payload;
     const GxrProgram* program = d->program;
-    SceGxmContext* context = vita2d_get_context();
+    SceGxmContext* context = melee_vgxm_get_context();
     if (s_rt_state.epoch != g_melee_vita_gxm_state_epoch) {
         s_rt_state.valid = false;
         s_rt_state.epoch = g_melee_vita_gxm_state_epoch;
@@ -2993,97 +3021,75 @@ static void exec_draw(const void* payload)
             sceGxmSetFragmentTexture(context, map, &d->textures[map]->gxm_tex);
 
     if (d->cpu_path) {
-        if (s_point_size_param != NULL) {
+        if (s_point_size_param.param != NULL) {
             void* vbuf = NULL;
             sceGxmReserveVertexDefaultUniformBuffer(context, &vbuf);
-            if (vbuf != NULL) sceGxmSetUniformDataF(vbuf, s_point_size_param, 0, 1, &d->point_size);
+            if (vbuf != NULL)
+                set_uniform_fast(vbuf, &s_point_size_param, 1u, &d->point_size, "uPointSize");
         }
     } else {
         const GxrVtxProgram* vp = d->vp;
         const GxrBumpVtxProgram* bump_vp = d->bump_vp;
-        const SceGxmProgramParameter* u_pos =
-            d->bump_path ? bump_vp->u_pos : vp->u_pos;
-        const SceGxmProgramParameter* u_nrm =
-            d->bump_path ? bump_vp->u_nrm : vp->u_nrm;
-        const SceGxmProgramParameter* u_proj =
-            d->bump_path ? bump_vp->u_proj : vp->u_proj;
-        const SceGxmProgramParameter* u_tex =
-            d->bump_path ? bump_vp->u_tex : vp->u_tex;
-        const SceGxmProgramParameter* u_post =
-            d->bump_path ? bump_vp->u_post : vp->u_post;
-        const SceGxmProgramParameter* u_light =
-            d->bump_path ? bump_vp->u_light : vp->u_light;
-        const SceGxmProgramParameter* u_mat =
-            d->bump_path ? bump_vp->u_mat : vp->u_mat;
-        const SceGxmProgramParameter* u_amb =
-            d->bump_path ? bump_vp->u_amb : vp->u_amb;
-        const SceGxmProgramParameter* u_point =
-            d->bump_path ? NULL : vp->u_point;
+        const MeleeVgxmUniform* u_pos =
+            d->bump_path ? &bump_vp->u_pos : &vp->u_pos;
+        const MeleeVgxmUniform* u_nrm =
+            d->bump_path ? &bump_vp->u_nrm : &vp->u_nrm;
+        const MeleeVgxmUniform* u_proj =
+            d->bump_path ? &bump_vp->u_proj : &vp->u_proj;
+        const MeleeVgxmUniform* u_tex =
+            d->bump_path ? &bump_vp->u_tex : &vp->u_tex;
+        const MeleeVgxmUniform* u_post =
+            d->bump_path ? &bump_vp->u_post : &vp->u_post;
+        const MeleeVgxmUniform* u_light =
+            d->bump_path ? &bump_vp->u_light : &vp->u_light;
+        const MeleeVgxmUniform* u_mat =
+            d->bump_path ? &bump_vp->u_mat : &vp->u_mat;
+        const MeleeVgxmUniform* u_amb =
+            d->bump_path ? &bump_vp->u_amb : &vp->u_amb;
+        const MeleeVgxmUniform* u_point =
+            d->bump_path ? NULL : &vp->u_point;
         const f32* in = d->uniforms;
         void* vbuf = NULL;
         sceGxmReserveVertexDefaultUniformBuffer(context, &vbuf);
         if (vbuf != NULL) {
-            if (u_pos) set_uniform(vbuf, u_pos, d->mtx_comps, in, "u_pos");
+            set_uniform_fast(vbuf, u_pos, d->mtx_comps, in, "u_pos");
             in += d->mtx_comps;
-            if (u_nrm) set_uniform(vbuf, u_nrm, d->mtx_comps, in, "u_nrm");
+            set_uniform_fast(vbuf, u_nrm, d->mtx_comps, in, "u_nrm");
             in += d->mtx_comps;
-            if (u_proj) set_uniform(vbuf, u_proj, 16, in, "u_proj");
+            set_uniform_fast(vbuf, u_proj, 16u, in, "u_proj");
             in += 16u;
-            if (u_tex && d->tex_comps)
-                set_uniform(vbuf, u_tex, d->tex_comps, in, "tex");
+            if (d->tex_comps)
+                set_uniform_fast(vbuf, u_tex, d->tex_comps, in, "tex");
             in += d->tex_comps;
-            if (u_post && d->tg_comps)
-                set_uniform(vbuf, u_post, d->tg_comps, in, "post");
+            if (d->tg_comps)
+                set_uniform_fast(vbuf, u_post, d->tg_comps, in, "post");
             in += d->tg_comps;
-            if (u_light && d->light_comps)
-                set_uniform(vbuf, u_light, d->light_comps, in, "light");
+            if (d->light_comps)
+                set_uniform_fast(vbuf, u_light, d->light_comps, in, "light");
             in += d->light_comps;
-            if (u_mat) set_uniform(vbuf, u_mat, 8, in, "u_mat");
+            set_uniform_fast(vbuf, u_mat, 8u, in, "u_mat");
             in += 8u;
-            if (u_amb) set_uniform(vbuf, u_amb, 8, in, "u_amb");
+            set_uniform_fast(vbuf, u_amb, 8u, in, "u_amb");
             in += 8u;
-            if (u_point && d->point_comps)
-                set_uniform(vbuf, u_point, d->point_comps, in, "u_point");
+            if (u_point != NULL && d->point_comps)
+                set_uniform_fast(vbuf, u_point, d->point_comps, in, "u_point");
         }
     }
-    {
-        bool any = false;
-        for (u32 i = 0; i < 4u; ++i)
-            if (program->registers[i] != NULL || program->konst[i] != NULL) any = true;
-        if (program->alpha_ref[0] != NULL ||
-            program->alpha_ref[1] != NULL) any = true;
-        if (program->z_bias != NULL) any = true;
-        if (program->fog_color != NULL || program->fog_params != NULL) any = true;
-        if (program->ind_mtx[0] != NULL || program->ind_mtx[1] != NULL) any = true;
-        if (any) {
-            void* fbuf = NULL;
-            sceGxmReserveFragmentDefaultUniformBuffer(context, &fbuf);
-            if (fbuf != NULL) {
-                for (u32 i = 0; i < 4u; ++i) {
-                    if (program->registers[i] != NULL)
-                        sceGxmSetUniformDataF(fbuf, program->registers[i], 0, 4, d->registers[i]);
-                    if (program->konst[i] != NULL)
-                        sceGxmSetUniformDataF(fbuf, program->konst[i], 0, 4, d->konst[i]);
-                }
-                for (u32 i = 0; i < 2u; ++i)
-                    if (program->alpha_ref[i] != NULL)
-                        sceGxmSetUniformDataF(
-                            fbuf, program->alpha_ref[i], 0, 1,
-                            &d->alpha_ref[i]);
-                if (program->z_bias != NULL)
-                    sceGxmSetUniformDataF(
-                        fbuf, program->z_bias, 0, 1, &d->z_bias);
-                if (program->fog_color != NULL)
-                    sceGxmSetUniformDataF(
-                        fbuf, program->fog_color, 0, 4, d->fog_color);
-                if (program->fog_params != NULL)
-                    sceGxmSetUniformDataF(
-                        fbuf, program->fog_params, 0, 4, d->fog_params);
-                for (u32 i = 0; i < 2u; ++i)
-                    if (program->ind_mtx[i] != NULL)
-                        sceGxmSetUniformDataF(
-                            fbuf, program->ind_mtx[i], 0, 4, d->ind_mtx[i]);
+    if (program->has_uniforms) {
+        void* fbuf = NULL;
+        sceGxmReserveFragmentDefaultUniformBuffer(context, &fbuf);
+        if (fbuf != NULL) {
+            for (u32 i = 0; i < 4u; ++i) {
+                set_uniform_fast(fbuf, &program->registers[i], 4u, d->registers[i], "uReg");
+                set_uniform_fast(fbuf, &program->konst[i], 4u, d->konst[i], "uK");
             }
+            set_uniform_fast(fbuf, &program->alpha_ref[0], 1u, &d->alpha_ref[0], "uAlphaRef0");
+            set_uniform_fast(fbuf, &program->alpha_ref[1], 1u, &d->alpha_ref[1], "uAlphaRef1");
+            set_uniform_fast(fbuf, &program->z_bias, 1u, &d->z_bias, "uZBias");
+            set_uniform_fast(fbuf, &program->fog_color, 4u, d->fog_color, "uFogColor");
+            set_uniform_fast(fbuf, &program->fog_params, 4u, d->fog_params, "uFogParams");
+            set_uniform_fast(fbuf, &program->ind_mtx[0], 4u, d->ind_mtx[0], "uIndMtx0");
+            set_uniform_fast(fbuf, &program->ind_mtx[1], 4u, d->ind_mtx[1], "uIndMtx1");
         }
     }
 
@@ -3111,7 +3117,7 @@ bool gxr_copy_depth(const SceGxmTexture* texture,
     if (!s_ready || s_depth_copy_fragment == NULL || texture == NULL ||
         vertices == NULL || indices == NULL)
         return false;
-    context = vita2d_get_context();
+    context = melee_vgxm_get_context();
     sceGxmSetVertexProgram(context, s_vertex_program);
     sceGxmSetFragmentProgram(context, s_depth_copy_fragment);
     sceGxmSetCullMode(context, SCE_GXM_CULL_NONE);
@@ -3134,7 +3140,7 @@ bool gxr_copy_color(const SceGxmTexture* texture,
     if (!s_ready || s_color_copy_fragment == NULL || texture == NULL ||
         vertices == NULL || indices == NULL)
         return false;
-    context = vita2d_get_context();
+    context = melee_vgxm_get_context();
     sceGxmSetVertexProgram(context, s_vertex_program);
     sceGxmSetFragmentProgram(context, s_color_copy_fragment);
     sceGxmSetCullMode(context, SCE_GXM_CULL_NONE);

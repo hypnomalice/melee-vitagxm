@@ -158,6 +158,7 @@ PLATFORM_SRCS=(
     platforms/vita/game/gx_submit.c
     platforms/vita/game/gxr_shader_cache.c
     platforms/vita/game/gxm_game.c
+    platforms/vita/game/vgxm_bridge.c
     platforms/vita/game/heap.c
     platforms/vita/game/main.c
     platforms/vita/game/opening_audio.c
@@ -199,25 +200,66 @@ COMMON_CPP=(
     "${CFG_FLAGS[@]}"
 )
 
-echo "==> Building platform sources..."
+echo "==> Building platform sources ($JOBS jobs)..."
 PLAT_OBJS=()
+PLAT_LIST="$BUILD_DIR/platform/sources.txt"
+: > "$PLAT_LIST"
 for rel in "${PLATFORM_SRCS[@]}"; do
-    src="$ROOT/$rel"
+    echo "$rel" >> "$PLAT_LIST"
     objname="${rel//\//__}"
-    objname="${objname%.cpp}.o"
-    objname="${objname%.c}.o"
-    obj="$BUILD_DIR/platform/obj/$objname"
-    PLAT_OBJS+=("$obj")
+    objname="${objname%.cpp}"
+    objname="${objname%.c}"
+    PLAT_OBJS+=("$BUILD_DIR/platform/obj/${objname}.o")
+done
+
+export SYSROOT
+compile_one_platform() {
+    local rel="$1"
+    local src="$ROOT/$rel"
+    local objname="${rel//\//__}"
+    objname="${objname%.cpp}"
+    objname="${objname%.c}"
+    local obj="$BUILD_DIR/platform/obj/${objname}.o"
+
     if [[ "$rel" == *.cpp ]]; then
-        arm-vita-eabi-g++ "${COMMON_CPP[@]}" "$src" -o "$obj"
+        arm-vita-eabi-g++ -std=c++20 \
+            -DTARGET_PC=1 -DTARGET_VITA=1 -DMELEE_PC=1 \
+            -I"$ROOT/extern/aurora/include" -I"$ROOT/extern/aurora/lib" \
+            -I"$ROOT/src" -I"$ROOT/src/sdk_include" -I"$SYSROOT/arm-vita-eabi/include" \
+            -fno-exceptions -fno-rtti -fno-short-enums -c \
+            -O3 -ffunction-sections -fdata-sections \
+            -march=armv7-a -mtune=cortex-a9 -mfpu=neon -mfloat-abi=hard \
+            -fsigned-char -fno-math-errno -funsafe-math-optimizations -fno-signed-zeros \
+            -ffp-contract=fast -DNDEBUG -DMELEE_VITA_RELEASE=1 \
+            "$src" -o "$obj"
     else
-        extra=()
-        if [[ "$rel" == "platforms/vita/vita_log.c" ]]; then
+        local extra=()
+        if [[ "$rel" == "platforms/vita/vita_log.c" || "$rel" == "platforms/vita/game/vgxm_bridge.c" ]]; then
             extra=(-fshort-enums)
         fi
-        arm-vita-eabi-gcc "${COMMON_C[@]}" "${extra[@]}" "$src" -o "$obj"
+        arm-vita-eabi-gcc -std=gnu11 \
+            -DTARGET_PC=1 -DTARGET_VITA=1 -DMELEE_PC=1 \
+            -DMELEE_VITA_DEFAULT_MENU_RESOLUTION_OPTION=2 \
+            -DMELEE_VITA_DEFAULT_GAMEPLAY_RESOLUTION_OPTION=1 \
+            -DMELEE_VITA_INTERNAL_WIDTH=576 -DMELEE_VITA_INTERNAL_HEIGHT=328 \
+            -DMELEE_VITA_GAMEPLAY_INTERNAL_WIDTH=720 -DMELEE_VITA_GAMEPLAY_INTERNAL_HEIGHT=408 \
+            -DMELEE_VITA_SCALED_SHADOW_FRAMES=1 \
+            -DMELEE_VITA_SCALED_GX_COPY_FRAMES=1 \
+            -DMELEE_VITA_RUNTIME_RESOLUTION_MENU=1 \
+            -DMELEE_VITA_GPU_BUMP_DL=1 \
+            -I"$ROOT/extern/aurora/include" -I"$ROOT/src" -I"$ROOT/src/sdk_include" \
+            -I"$ROOT/platforms/vita/game" -I"$SYSROOT/arm-vita-eabi/include" \
+            -Wall -Wextra -Werror -Wno-parentheses -fno-short-enums \
+            -include "$COMPAT_H" -c \
+            -O3 -ffunction-sections -fdata-sections \
+            -march=armv7-a -mtune=cortex-a9 -mfpu=neon -mfloat-abi=hard \
+            -fsigned-char -fno-math-errno -funsafe-math-optimizations -fno-signed-zeros \
+            -ffp-contract=fast -DNDEBUG -DMELEE_VITA_RELEASE=1 \
+            "${extra[@]}" "$src" -o "$obj"
     fi
-done
+}
+export -f compile_one_platform
+xargs -P "$JOBS" -I {} bash -c 'compile_one_platform "$@"' _ {} < "$PLAT_LIST"
 
 ELF="$BUILD_DIR/melee-full.elf"
 VELF="$BUILD_DIR/melee-full.velf"
@@ -225,15 +267,14 @@ EBOOT="$BUILD_DIR/eboot.bin"
 SFO="$BUILD_DIR/param.sfo"
 VPK="$BUILD_DIR/SmashMeleeVitaGXM.vpk"
 
-echo "==> Linking ELF..."
+echo "==> Linking ELF (pure-MIT VitaGXM, zero libvita2d, zero --wrap hacks)..."
 arm-vita-eabi-gcc -fno-short-enums -Wl,-q -Wl,-z,nocopyreloc \
-    -Wl,--defsym=__sce_headroom=0x1000 -Wl,--gc-sections \
-    -Wl,--wrap=sceGxmBeginScene -Wl,--wrap=sceGxmCreateRenderTarget \
+    -Wl,--defsym=__sce_headroom=0x1000 -Wl,--gc-sections -Wl,--no-enum-size-warning \
     -L"$SYSROOT/arm-vita-eabi/lib" \
     "${PLAT_OBJS[@]}" \
     -Wl,--start-group "$GAME_ARCHIVE" -Wl,--end-group \
-    -lSceCtrl_stub -lScePower_stub -lSceDisplay_stub -lSceAudio_stub -lSceJpeg_stub -lSceKernelThreadMgr_stub \
-    -lvita2d -lSceGxm_stub -lSceDisplay_stub -lSceAppMgr_stub \
+    -lVitaGXM -lSceKernelDmacMgr_stub -lSceCtrl_stub -lScePower_stub -lSceDisplay_stub -lSceAudio_stub \
+    -lSceJpeg_stub -lSceKernelThreadMgr_stub -lSceGxm_stub -lSceAppMgr_stub \
     -lSceTouch_stub -lSceCommonDialog_stub -lm -lSceProcessmgr_stub \
     -lSceSysmem_stub -lSceLibKernel_stub -lSceKernelModulemgr_stub -lSceSysmodule_stub \
     -lvitashark -lSceShaccCgExt -ltaihen_stub -lSceShaccCg_stub_weak \

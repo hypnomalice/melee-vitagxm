@@ -8,11 +8,11 @@
 #include "gx_render.h"
 #include "gx_submit.h"
 #include "profiler_live.h"
+#include "vgxm_bridge.h"
 #include "../vita_log.h"
 
 #include <dolphin/gx/GXEnum.h>
 #include <psp2/gxm.h>
-#include <vita2d.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/sysmem.h>
 
@@ -85,8 +85,7 @@ static void* s_main_color_data;
 static u32 s_main_color_stride;
 static void* s_main_depth_data;
 typedef struct MeleeVitaResolutionTarget {
-    vita2d_texture* texture;
-    SceGxmSyncObject* sync;
+    MeleeVitaTexture* texture;
 } MeleeVitaResolutionTarget;
 static MeleeVitaResolutionTarget
     s_resolution_targets[MELEE_VITA_RESOLUTION_OPTION_COUNT];
@@ -101,108 +100,24 @@ static int s_menu_resolution_option =
 static int s_gameplay_resolution_option =
     MELEE_VITA_DEFAULT_GAMEPLAY_RESOLUTION_OPTION;
 static int s_active_resolution_option = MELEE_VITA_RESOLUTION_NATIVE;
-static vita2d_texture* s_active_internal_target;
+static MeleeVitaTexture* s_active_internal_target;
 static bool s_rendering_internal;
 static u32 s_render_width = MELEE_VITA_DISPLAY_WIDTH;
 static u32 s_render_height = MELEE_VITA_DISPLAY_HEIGHT;
 
 #define VITA_MAIN_SCENES_PER_FRAME 8u
 
-int __real_sceGxmCreateRenderTarget(
-    const SceGxmRenderTargetParams* params,
-    SceGxmRenderTarget** render_target);
-
-int __wrap_sceGxmCreateRenderTarget(
-    const SceGxmRenderTargetParams* params,
-    SceGxmRenderTarget** render_target)
-{
-    SceGxmRenderTargetParams adjusted;
-
-    if (params == NULL) {
-        return __real_sceGxmCreateRenderTarget(params, render_target);
-    }
-    adjusted = *params;
-    if (((adjusted.width == 960u && adjusted.height == 544u) ||
-         (adjusted.width == 720u && adjusted.height == 408u) ||
-         (adjusted.width == 576u && adjusted.height == 328u) ||
-         (adjusted.width == 480u && adjusted.height == 272u)) &&
-        adjusted.scenesPerFrame < VITA_MAIN_SCENES_PER_FRAME) {
-        /* EFB copies end and resume the display scene. libvita2d declares one
-         * scene per frame, but GXM requires this field to cover every resume. */
-        adjusted.scenesPerFrame = VITA_MAIN_SCENES_PER_FRAME;
-    }
-    return __real_sceGxmCreateRenderTarget(&adjusted, render_target);
-}
-
-int __real_sceGxmBeginScene(
-    SceGxmContext* context, unsigned int flags,
-    const SceGxmRenderTarget* render_target,
-    const SceGxmValidRegion* valid_region,
-    SceGxmSyncObject* vertex_sync_object,
-    SceGxmSyncObject* fragment_sync_object,
-    const SceGxmColorSurface* color_surface,
-    const SceGxmDepthStencilSurface* depth_stencil);
-
 /* A frame is split into several GXM scenes whenever it copies the frame
  * mid-way (GXCopyTex: refraction for the Cloaking Device, results
- * portraits, stage monitors) or renders an offscreen pass.  GXM neither
- * stores depth at the end of a scene nor reloads it at the start of the
- * next unless asked, so everything drawn after a split depth-tested against
- * a cleared buffer: water drew over the bottoms of Great Bay's props while
- * a fighter was cloaked.  For split frames, the main scenes store depth and
- * the resumed ones reload it.  Set on the render thread. */
+ * portraits, stage monitors) or renders an offscreen pass.  For split
+ * frames, VitaGXM's target pass helper explicitly enables depth
+ * ForceStore/ForceLoad without any --wrap linker hacks. */
 static int s_rt_split_frame;
-static int s_rt_resume_scene;
-static int s_rt_main_begin;
-
-int __wrap_sceGxmBeginScene(
-    SceGxmContext* context, unsigned int flags,
-    const SceGxmRenderTarget* render_target,
-    const SceGxmValidRegion* valid_region,
-    SceGxmSyncObject* vertex_sync_object,
-    SceGxmSyncObject* fragment_sync_object,
-    const SceGxmColorSurface* color_surface,
-    const SceGxmDepthStencilSurface* depth_stencil)
-{
-    SceGxmSyncObject* fragment_sync = fragment_sync_object;
-    SceGxmDepthStencilSurface kept_depth;
-    if (s_rt_main_begin && s_rt_split_frame && depth_stencil != NULL) {
-        kept_depth = *depth_stencil;
-        sceGxmDepthStencilSurfaceSetForceStoreMode(
-            &kept_depth, SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED);
-        if (s_rt_resume_scene)
-            sceGxmDepthStencilSurfaceSetForceLoadMode(
-                &kept_depth, SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED);
-        depth_stencil = &kept_depth;
-    }
-    if (fragment_sync == NULL) {
-        int option;
-        for (option = MELEE_VITA_RESOLUTION_75;
-             option < MELEE_VITA_RESOLUTION_OPTION_COUNT; ++option) {
-            MeleeVitaResolutionTarget* target =
-                &s_resolution_targets[option];
-            if (target->texture != NULL &&
-                render_target == target->texture->gxm_rtgt) {
-                fragment_sync = target->sync;
-                break;
-            }
-        }
-    }
-    const int result = __real_sceGxmBeginScene(
-        context, flags, render_target, valid_region, vertex_sync_object,
-        fragment_sync, color_surface, depth_stencil);
-    if (result >= 0 && color_surface != NULL && depth_stencil != NULL) {
-        s_main_color_data = sceGxmColorSurfaceGetData(color_surface);
-        s_main_color_stride =
-            sceGxmColorSurfaceGetStrideInPixels(color_surface);
-        s_main_depth_data = depth_stencil->depthData;
-    }
-    return result;
-}
+static int s_rt_frame_open;
 
 typedef struct VitaTextureCacheEntry {
     MeleeVitaTextureSource source;
-    vita2d_texture* texture;
+    MeleeVitaTexture* texture;
     u32 content_generation;
     u32 sample_hash;
     u32 last_used_frame;
@@ -222,10 +137,10 @@ static VitaTextureCacheEntry* s_textures;
 #define VITA_COPY_TEXTURES 16u
 static struct {
     MeleeVitaCopyTextureBinding binding;
-    vita2d_texture* texture;
+    MeleeVitaTexture* texture;
     u32 width, height, frame;
 } s_copy_textures[VITA_COPY_TEXTURES];
-static void retire_texture(struct vita2d_texture* texture);
+static void retire_texture(struct MeleeVitaTexture* texture);
 
 /* Chained hash over the texture cache.  This used to be a direct-mapped
  * "last hit" table in front of the entry list: two textures sharing a slot
@@ -301,7 +216,7 @@ static void free_textures(void)
     VitaTextureCacheEntry* entry = s_textures;
     while (entry != NULL) {
         VitaTextureCacheEntry* next = entry->next;
-        if (entry->texture != NULL) vita2d_free_texture(entry->texture);
+        if (entry->texture != NULL) melee_vgxm_texture_destroy(entry->texture);
         free(entry);
         entry = next;
     }
@@ -427,8 +342,8 @@ static int refresh_texture_impl(VitaTextureCacheEntry* entry,
     u8* destination;
     u32 stride;
     u32 y;
-    destination = vita2d_texture_get_datap(entry->texture);
-    stride = vita2d_texture_get_stride(entry->texture);
+    destination = melee_vgxm_texture_data(entry->texture);
+    stride = melee_vgxm_texture_stride(entry->texture);
     if (source->chroma_u != NULL) {
         if (decode_yuv420(source, destination, stride) != 0) return -1;
         entry->content_generation = s_texture_content_generation;
@@ -488,7 +403,7 @@ static int refresh_texture_impl(VitaTextureCacheEntry* entry,
     return 0;
 }
 
-static vita2d_texture* get_texture(const MeleeVitaTextureSource* source)
+static MeleeVitaTexture* get_texture(const MeleeVitaTextureSource* source)
 {
     VitaTextureCacheEntry* entry;
     u32 sample;
@@ -592,17 +507,17 @@ static vita2d_texture* get_texture(const MeleeVitaTextureSource* source)
     entry->light_hash = texture_sample_hash_n(source, 8u);
     entry->hash_frame = s_frame_counter;
     entry->last_used_frame = s_frame_counter;
-    entry->texture = vita2d_create_empty_texture(source->width, source->height);
+    entry->texture = melee_vgxm_texture_create(source->width, source->height);
 #ifndef MELEE_VITA_LINEAR_TEXTURES
     /* Game textures are almost all power-of-two; store those swizzled so
      * the GPU samples them cache-friendly (see texture_swizzle.h). */
     if (entry->texture != NULL && source->chroma_u == NULL &&
         melee_vita_swizzle_supported(source->width, source->height) &&
-        vita2d_texture_get_stride(entry->texture) ==
+        melee_vgxm_texture_stride(entry->texture) ==
             source->width * sizeof(u32) &&
         sceGxmTextureInitSwizzled(
             &entry->texture->gxm_tex,
-            vita2d_texture_get_datap(entry->texture),
+            melee_vgxm_texture_data(entry->texture),
             SCE_GXM_TEXTURE_FORMAT_A8B8G8R8,
             source->width, source->height, 0) >= 0) {
         entry->swizzled = 1u;
@@ -616,15 +531,13 @@ static vita2d_texture* get_texture(const MeleeVitaTextureSource* source)
             melee_vita_log_info("[GXR] texture decode failed fmt=%u %ux%u pal=%p",
                                 (unsigned) source->format, source->width,
                                 source->height, source->palette);
-        if (entry->texture != NULL) vita2d_free_texture(entry->texture);
+        if (entry->texture != NULL) melee_vgxm_texture_destroy(entry->texture);
         free(entry);
         return NULL;
     }
-    vita2d_texture_set_filters(entry->texture,
-        source->min_filter == 0u ? SCE_GXM_TEXTURE_FILTER_POINT
-                                 : SCE_GXM_TEXTURE_FILTER_LINEAR,
-        source->mag_filter == 0u ? SCE_GXM_TEXTURE_FILTER_POINT
-                                 : SCE_GXM_TEXTURE_FILTER_LINEAR);
+    melee_vgxm_texture_set_filters(entry->texture,
+        source->min_filter != 0u,
+        source->mag_filter != 0u);
     {
         const int ru = sceGxmTextureSetUAddrMode(&entry->texture->gxm_tex,
                                                  address_mode(source->wrap_s));
@@ -715,7 +628,7 @@ static SceGxmDepthFunc depth_function(u32 function)
 
 static void rt_default_depth(void)
 {
-    SceGxmContext* context = vita2d_get_context();
+    SceGxmContext* context = melee_vgxm_get_context();
     sceGxmSetFrontDepthFunc(context, SCE_GXM_DEPTH_FUNC_ALWAYS);
     sceGxmSetBackDepthFunc(context, SCE_GXM_DEPTH_FUNC_ALWAYS);
     sceGxmSetFrontDepthWriteEnable(context, SCE_GXM_DEPTH_WRITE_DISABLED);
@@ -727,7 +640,7 @@ static void rt_set_viewport(u32 width, u32 height, bool clear_depth)
     const f32 half_width = (f32) width * 0.5f;
     const f32 half_height = (f32) height * 0.5f;
     sceGxmSetViewport(
-        vita2d_get_context(), half_width, half_width,
+        melee_vgxm_get_context(), half_width, half_width,
         half_height, -half_height, clear_depth ? 1.0f : 0.0f,
         clear_depth ? 0.0f : 1.0f);
 }
@@ -746,44 +659,36 @@ static u32 effective_native_reasons(u32 native_reasons)
         native_reasons, scaled_shadow_frames, scaled_gx_copy_frames);
 }
 
-static bool resolution_target_create(int option)
+static bool resolution_target_create_ex(int option, bool allow_native)
 {
     MeleeVitaResolutionTarget* target;
     u32 width;
     u32 height;
-    int sync_result;
 
-    if (option == MELEE_VITA_RESOLUTION_NATIVE)
+    if (option == MELEE_VITA_RESOLUTION_NATIVE && !allow_native)
         return true;
     if (!melee_vita_resolution_option_dimensions(option, &width, &height))
         return false;
     target = &s_resolution_targets[option];
     if (target->texture != NULL)
         return true;
-    target->texture = vita2d_create_empty_texture_rendertarget(
-        width, height, SCE_GXM_TEXTURE_FORMAT_A8B8G8R8);
+    target->texture = melee_vgxm_target_create(
+        width, height, VITA_MAIN_SCENES_PER_FRAME, 1);
     if (target->texture == NULL) {
         melee_vita_log_info(
             "[GXM] internal EFB allocation failed for %ux%u; setting unchanged",
             width, height);
         return false;
     }
-    sync_result = sceGxmSyncObjectCreate(&target->sync);
-    if (sync_result < 0) {
-        melee_vita_log_info(
-            "[GXM] internal EFB sync creation failed for %ux%u: 0x%08x",
-            width, height, (u32) sync_result);
-        vita2d_free_texture(target->texture);
-        target->texture = NULL;
-        target->sync = NULL;
-        return false;
-    }
-    vita2d_texture_set_filters(
-        target->texture, SCE_GXM_TEXTURE_FILTER_LINEAR,
-        SCE_GXM_TEXTURE_FILTER_LINEAR);
+    melee_vgxm_texture_set_filters(target->texture, 1, 1);
     melee_vita_log_info(
         "[GXM] internal EFB target ready %ux%u", width, height);
     return true;
+}
+
+static bool resolution_target_create(int option)
+{
+    return resolution_target_create_ex(option, false);
 }
 
 static bool resolution_scaling_enabled(void)
@@ -817,6 +722,16 @@ static void rt_begin_scene_impl(u32 clear_color, int clear)
         option < MELEE_VITA_RESOLUTION_OPTION_COUNT) {
         s_active_internal_target = s_resolution_targets[option].texture;
     }
+    /* Split native 960x544 frames (EFB copy or shadow map) use an offscreen
+     * 960x544 target so depth ForceStore/ForceLoad and color/depth readback
+     * pointers are exact without --wrap linker hacks. */
+    if (s_active_internal_target == NULL && s_rt_split_frame != 0) {
+        if (resolution_target_create_ex(MELEE_VITA_RESOLUTION_NATIVE, true)) {
+            s_active_internal_target =
+                s_resolution_targets[MELEE_VITA_RESOLUTION_NATIVE].texture;
+            option = MELEE_VITA_RESOLUTION_NATIVE;
+        }
+    }
     s_rendering_internal = s_active_internal_target != NULL;
     s_active_resolution_option = s_rendering_internal
         ? option : MELEE_VITA_RESOLUTION_NATIVE;
@@ -828,18 +743,18 @@ static void rt_begin_scene_impl(u32 clear_color, int clear)
         s_render_width = MELEE_VITA_DISPLAY_WIDTH;
         s_render_height = MELEE_VITA_DISPLAY_HEIGHT;
     }
-    s_rt_resume_scene = !clear;
-    s_rt_main_begin = 1;
     if (s_rendering_internal) {
-        vita2d_pool_reset();
-        vita2d_start_drawing_advanced(s_active_internal_target, 0u);
+        melee_vgxm_begin_target_scene(
+            s_active_internal_target, s_rt_split_frame, !clear,
+            &s_main_color_data, &s_main_color_stride, &s_main_depth_data);
     } else {
-        vita2d_start_drawing();
+        s_main_color_data = NULL;
+        s_main_color_stride = 0u;
+        s_main_depth_data = NULL;
+        melee_vgxm_begin_display_scene();
     }
-    s_rt_main_begin = 0;
-    s_rt_resume_scene = 0;
     ++g_melee_vita_gxm_state_epoch;
-    context = vita2d_get_context();
+    context = melee_vgxm_get_context();
     rt_set_viewport(s_render_width, s_render_height, false);
     if (clear) {
         /* GXCopyDisp(..., GX_TRUE) clears the EFB depth buffer as well as
@@ -849,14 +764,12 @@ static void rt_begin_scene_impl(u32 clear_color, int clear)
         sceGxmSetBackDepthFunc(context, SCE_GXM_DEPTH_FUNC_ALWAYS);
         sceGxmSetFrontDepthWriteEnable(context, SCE_GXM_DEPTH_WRITE_ENABLED);
         sceGxmSetBackDepthWriteEnable(context, SCE_GXM_DEPTH_WRITE_ENABLED);
-        /* Cull mode is context state that survives scene boundaries.  If the
-         * previous frame ended on a culled draw, vita2d's clear fan can be
-         * culled away and the frame keeps its old contents (vi1202 showed
-         * the Giga transformation behind a trail of trophies). */
         sceGxmSetCullMode(context, SCE_GXM_CULL_NONE);
         rt_set_viewport(s_render_width, s_render_height, true);
-        vita2d_set_clear_color(clear_color);
-        vita2d_clear_screen();
+        melee_vgxm_draw_rect(0.0f, 0.0f,
+                             (f32) s_render_width, (f32) s_render_height,
+                             s_render_width, s_render_height,
+                             clear_color, MELEE_VGXM_BLEND_OPAQUE);
         rt_set_viewport(s_render_width, s_render_height, false);
     }
     rt_default_depth();
@@ -891,12 +804,22 @@ static int render_thread(SceSize args, void* argp)
         frame = s_exec_frame;
         t0 = sceKernelGetProcessTimeWide();
         s_rt_split_frame = rq_frame_splits(frame);
+        melee_vgxm_begin_frame();
+        s_rt_frame_open = 1;
         rt_begin_scene(frame->clear_color, 1);
         while (offset < frame->size) {
             const RqCommand* command = (const RqCommand*) (frame->cmds + offset);
             offset += sizeof(RqCommand);
             command->exec(frame->cmds + offset);
             offset += command->size;
+        }
+        if (s_rt_frame_open) {
+            if (s_rendering_internal)
+                melee_vgxm_end_target_scene();
+            else
+                melee_vgxm_end_display_scene();
+            melee_vgxm_end_frame();
+            s_rt_frame_open = 0;
         }
         melee_vita_prof_add(VPZ_RT_EXEC, sceKernelGetProcessTimeWide() - t0);
         sceKernelSignalSema(s_rq_done, 1);
@@ -1089,7 +1012,7 @@ bool melee_vita_gxm_apply_resolution_options(void)
         return false;
     }
     rq_wait_idle();
-    vita2d_wait_rendering_done();
+    melee_vgxm_wait_idle();
     if (!resolution_target_create(requested_menu) ||
         !resolution_target_create(requested_gameplay)) {
         g_melee_vita_menu_resolution_option = s_menu_resolution_option;
@@ -1109,12 +1032,8 @@ bool melee_vita_gxm_apply_resolution_options(void)
 
 int melee_vita_gxm_init(void)
 {
-    int result;
     if (s_initialized) return 0;
-    result = vita2d_init_advanced(8u * 1024u * 1024u);
-    if (result == 0) return -1;
-    vita2d_set_vblank_wait(0);
-    vita2d_set_clear_color(RGBA8(0, 0, 0, 255));
+    if (melee_vgxm_init() != 0) return -1;
 #ifdef MELEE_VITA_RUNTIME_RESOLUTION_MENU
     resolution_config_load();
     s_menu_resolution_option = g_melee_vita_menu_resolution_option;
@@ -1173,7 +1092,7 @@ int melee_vita_gxm_init(void)
     melee_vita_log_info("[RQ] render thread started on core 1");
 #ifndef MELEE_VITA_GX_LEGACY_RENDERER
     if (gxr_init() != 0)
-        melee_vita_log_info("[GXR] falling back to the legacy vita2d GX path");
+        melee_vita_log_info("[GXR] falling back to the legacy VitaGXM 2D GX path");
     else
         gxs_init();
 #endif
@@ -1187,32 +1106,28 @@ void melee_vita_gxm_shutdown(void)
     s_rq_quit = 1;
     sceKernelSignalSema(s_rq_work, 1);
     sceKernelWaitThreadEnd(s_rq_thread, NULL, NULL);
-    vita2d_wait_rendering_done();
+    melee_vgxm_wait_idle();
     free_textures();
-    for (int option = MELEE_VITA_RESOLUTION_75;
+    for (int option = MELEE_VITA_RESOLUTION_NATIVE;
          option < MELEE_VITA_RESOLUTION_OPTION_COUNT; ++option) {
         MeleeVitaResolutionTarget* target =
             &s_resolution_targets[option];
         if (target->texture != NULL) {
-            vita2d_free_texture(target->texture);
+            melee_vgxm_texture_destroy(target->texture);
             target->texture = NULL;
-        }
-        if (target->sync != NULL) {
-            sceGxmSyncObjectDestroy(target->sync);
-            target->sync = NULL;
         }
     }
     s_active_internal_target = NULL;
-    vita2d_fini();
+    melee_vgxm_shutdown();
     s_initialized = 0;
 }
 
 /* ---- deferred texture frees (the render thread may still sample them) ---- */
 
 #define RQ_GRAVEYARD 32u
-static struct { vita2d_texture* texture; u32 frame; } s_graveyard[RQ_GRAVEYARD];
+static struct { MeleeVitaTexture* texture; u32 frame; } s_graveyard[RQ_GRAVEYARD];
 
-static void retire_texture(vita2d_texture* texture)
+static void retire_texture(MeleeVitaTexture* texture)
 {
     u32 i;
     if (texture == NULL) return;
@@ -1223,14 +1138,14 @@ static void retire_texture(vita2d_texture* texture)
             return;
         }
     rq_wait_idle();
-    vita2d_free_texture(texture);
+    melee_vgxm_texture_destroy(texture);
 }
 
 static void collect_graveyard(void)
 {
     for (u32 i = 0; i < RQ_GRAVEYARD; ++i)
         if (s_graveyard[i].texture != NULL && s_frame_counter - s_graveyard[i].frame >= 3u) {
-            vita2d_free_texture(s_graveyard[i].texture);
+            melee_vgxm_texture_destroy(s_graveyard[i].texture);
             s_graveyard[i].texture = NULL;
         }
 }
@@ -1239,12 +1154,12 @@ static void free_copy_textures(void)
 {
     for (u32 i = 0; i < VITA_COPY_TEXTURES; ++i) {
         if (s_copy_textures[i].texture != NULL)
-            vita2d_free_texture(s_copy_textures[i].texture);
+            melee_vgxm_texture_destroy(s_copy_textures[i].texture);
     }
     memset(s_copy_textures, 0, sizeof(s_copy_textures));
     for (u32 i = 0; i < RQ_GRAVEYARD; ++i) {
         if (s_graveyard[i].texture != NULL)
-            vita2d_free_texture(s_graveyard[i].texture);
+            melee_vgxm_texture_destroy(s_graveyard[i].texture);
     }
     memset(s_graveyard, 0, sizeof(s_graveyard));
 }
@@ -1284,7 +1199,7 @@ void melee_vita_gxm_invalidate_textures(void)
     if (!s_texture_invalidation_pending)
         melee_vita_gxm_prepare_texture_invalidation();
     if (s_initialized) {
-        vita2d_wait_rendering_done();
+        melee_vgxm_wait_idle();
     }
 #ifndef MELEE_VITA_RELEASE
     gpu_done = sceKernelGetProcessTimeWide();
@@ -1333,47 +1248,20 @@ void melee_vita_gxm_log_memory(const char* phase)
 #endif
 }
 
-/* A plain vita2d texture with a GXM render target over its own memory, so a
- * texture copy can be drawn into it on the GPU.  vita2d_free_texture destroys
- * gxm_rtgt, so the texture can be retired like any other. */
-static vita2d_texture* create_copy_target(u32 width, u32 height)
+/* A VitaGXM offscreen render target over its own color buffer, so a texture
+ * copy or shadow pass can be drawn into it on the GPU. */
+static MeleeVitaTexture* create_copy_target(u32 width, u32 height)
 {
-    SceGxmRenderTargetParams params;
-    vita2d_texture* texture = vita2d_create_empty_texture(width, height);
-    int err;
+    MeleeVitaTexture* texture = melee_vgxm_target_create(width, height, 1u, 0);
     if (texture == NULL) {
-        melee_vita_log_info("[GXCOPY] texture alloc failed %ux%u", width, height);
+        melee_vita_log_info("[GXCOPY] target alloc failed %ux%u", width, height);
         return NULL;
-    }
-    memset(&params, 0, sizeof(params));
-    params.flags = 0;
-    params.width = (u16) width;
-    params.height = (u16) height;
-    params.scenesPerFrame = 1;
-    params.multisampleMode = SCE_GXM_MULTISAMPLE_NONE;
-    params.multisampleLocations = 0;
-    params.driverMemBlock = -1;
-    err = sceGxmCreateRenderTarget(&params, &texture->gxm_rtgt);
-    if (err < 0) {
-        melee_vita_log_info("[GXCOPY] render target %ux%u failed 0x%08x", width, height, (unsigned) err);
-        texture->gxm_rtgt = NULL;
-        return texture;
-    }
-    err = sceGxmColorSurfaceInit(&texture->gxm_sfc, SCE_GXM_COLOR_FORMAT_A8B8G8R8,
-                                 SCE_GXM_COLOR_SURFACE_LINEAR, SCE_GXM_COLOR_SURFACE_SCALE_NONE,
-                                 SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT, width, height,
-                                 vita2d_texture_get_stride(texture) / 4u,
-                                 vita2d_texture_get_datap(texture));
-    if (err < 0) {
-        melee_vita_log_info("[GXCOPY] color surface %ux%u failed 0x%08x", width, height, (unsigned) err);
-        sceGxmDestroyRenderTarget(texture->gxm_rtgt);
-        texture->gxm_rtgt = NULL;
     }
     return texture;
 }
 
-vita2d_texture* melee_vita_gxm_copy_texture(const void* key, u32 width,
-                                            u32 height, bool* created)
+MeleeVitaTexture* melee_vita_gxm_copy_texture(const void* key, u32 width,
+                                              u32 height, bool* created)
 {
     u32 c, free_slot = VITA_COPY_TEXTURES;
     /* Queued draws resolve textures through s_copy_textures. */
@@ -1418,8 +1306,7 @@ vita2d_texture* melee_vita_gxm_copy_texture(const void* key, u32 width,
     s_copy_textures[free_slot].texture = create_copy_target(width, height);
     if (s_copy_textures[free_slot].texture != NULL) {
         if (created != NULL) *created = true;
-        vita2d_texture_set_filters(s_copy_textures[free_slot].texture, SCE_GXM_TEXTURE_FILTER_LINEAR,
-                                   SCE_GXM_TEXTURE_FILTER_LINEAR);
+        melee_vgxm_texture_set_filters(s_copy_textures[free_slot].texture, 1, 1);
         /* Copied maps are sampled by projection (HSD shadow maps especially),
          * so anything outside the map must clamp to its edge, not repeat. */
         sceGxmTextureSetUAddrMode(&s_copy_textures[free_slot].texture->gxm_tex, SCE_GXM_TEXTURE_ADDR_CLAMP);
@@ -1430,11 +1317,11 @@ vita2d_texture* melee_vita_gxm_copy_texture(const void* key, u32 width,
     return s_copy_textures[free_slot].texture;
 }
 
-vita2d_texture* melee_vita_gxm_texture(const MeleeVitaTextureSource* source)
+MeleeVitaTexture* melee_vita_gxm_texture(const MeleeVitaTextureSource* source)
 {
 #ifdef MELEE_VITA_PROFILER
     const u64 started = sceKernelGetProcessTimeWide();
-    vita2d_texture* texture = get_texture(source);
+    MeleeVitaTexture* texture = get_texture(source);
     melee_vita_profiler_record_duration(
         40u, sceKernelGetProcessTimeWide() - started);
     melee_vita_profiler_record_duration(41u, 1u);
@@ -1447,7 +1334,7 @@ vita2d_texture* melee_vita_gxm_texture(const MeleeVitaTextureSource* source)
 /* ---- EFB copy ---- */
 
 typedef struct RqCopy {
-    vita2d_texture* target;
+    MeleeVitaTexture* target;
     GxrVertex* vertices;
     u16* indices;
     u32 width, height;
@@ -1467,7 +1354,7 @@ static void* render_fb(void)
 
 static void clear_copy_region(f32 x, f32 y, f32 width, f32 height)
 {
-    SceGxmContext* context = vita2d_get_context();
+    SceGxmContext* context = melee_vgxm_get_context();
     const f32 scale_x =
         (f32) s_render_width / (f32) MELEE_VITA_DISPLAY_WIDTH;
     const f32 scale_y =
@@ -1479,11 +1366,11 @@ static void clear_copy_region(f32 x, f32 y, f32 width, f32 height)
     sceGxmSetBackDepthWriteEnable(context, SCE_GXM_DEPTH_WRITE_ENABLED);
     /* zScale 0 / zOffset 1 writes the far plane, as a GX clear does. */
     rt_set_viewport(s_render_width, s_render_height, true);
-    vita2d_set_blend_mode_add(0);
-    vita2d_draw_rectangle(x * scale_x, y * scale_y,
-                          width > 0.0f ? width * scale_x : 1.0f,
-                          height > 0.0f ? height * scale_y : 1.0f,
-                          s_exec_frame->clear_color);
+    melee_vgxm_draw_rect(x * scale_x, y * scale_y,
+                         width > 0.0f ? width * scale_x : 1.0f,
+                         height > 0.0f ? height * scale_y : 1.0f,
+                         s_render_width, s_render_height,
+                         s_exec_frame->clear_color, MELEE_VGXM_BLEND_OPAQUE);
     rt_set_viewport(s_render_width, s_render_height, false);
     rt_default_depth();
 }
@@ -1506,10 +1393,13 @@ static void exec_copy(const void* payload)
 static void exec_copy_impl(const void* payload)
 {
     const RqCopy* c = payload;
-    SceGxmContext* context = vita2d_get_context();
+    SceGxmContext* context = melee_vgxm_get_context();
     const bool depth_copy = c->format == GX_TF_Z24X8;
     const void* fb = depth_copy ? s_main_depth_data : render_fb();
-    vita2d_end_drawing();
+    if (s_rendering_internal)
+        melee_vgxm_end_target_scene();
+    else
+        melee_vgxm_end_display_scene();
 #ifdef MELEE_VITA_RENDER_TRACE
     {
         static u32 logged, window;
@@ -1525,17 +1415,17 @@ static void exec_copy_impl(const void* payload)
         /* GPU copy: sample the partially rendered back buffer, including its
          * alpha, into the render-target texture.  Results portraits and Snag
          * a Trophy composite these captures over another scene. */
-        static vita2d_texture source;
+        static SceGxmTexture source_tex;
         const f32 tex_w = (f32) c->width * c->sx;
         const f32 tex_h = (f32) c->height * c->sy;
         int texture_error;
         if (depth_copy)
             texture_error = sceGxmTextureInitTiled(
-                &source.gxm_tex, fb, SCE_GXM_TEXTURE_FORMAT_U24X8_DS,
+                &source_tex, fb, SCE_GXM_TEXTURE_FORMAT_U24X8_DS,
                 s_render_width, s_render_height, 0);
         else
             texture_error = sceGxmTextureInitLinearStrided(
-                &source.gxm_tex, fb, SCE_GXM_TEXTURE_FORMAT_A8B8G8R8,
+                &source_tex, fb, SCE_GXM_TEXTURE_FORMAT_A8B8G8R8,
                 s_render_width, s_render_height,
                 s_main_color_stride * sizeof(u32));
         if (texture_error < 0) {
@@ -1544,14 +1434,14 @@ static void exec_copy_impl(const void* payload)
                 (unsigned) c->format, (unsigned) texture_error);
         }
         sceGxmTextureSetMinFilter(
-            &source.gxm_tex, depth_copy ? SCE_GXM_TEXTURE_FILTER_POINT
-                                        : SCE_GXM_TEXTURE_FILTER_LINEAR);
+            &source_tex, depth_copy ? SCE_GXM_TEXTURE_FILTER_POINT
+                                    : SCE_GXM_TEXTURE_FILTER_LINEAR);
         sceGxmTextureSetMagFilter(
-            &source.gxm_tex, depth_copy ? SCE_GXM_TEXTURE_FILTER_POINT
-                                        : SCE_GXM_TEXTURE_FILTER_LINEAR);
+            &source_tex, depth_copy ? SCE_GXM_TEXTURE_FILTER_POINT
+                                    : SCE_GXM_TEXTURE_FILTER_LINEAR);
         {
-            const int err = sceGxmBeginScene(context, 0, c->target->gxm_rtgt, NULL, NULL, NULL,
-                                             &c->target->gxm_sfc, NULL);
+            const int err = melee_vgxm_begin_target_scene(
+                c->target, 0, 0, NULL, NULL, NULL);
             static u32 logged;
             if (err < 0 && logged++ < 8u)
                 melee_vita_log_info("[GXCOPY] begin scene failed 0x%08x", (unsigned) err);
@@ -1560,16 +1450,15 @@ static void exec_copy_impl(const void* payload)
                           (f32) c->height * 0.5f, -(f32) c->height * 0.5f, 0.0f, 1.0f);
         sceGxmSetCullMode(context, SCE_GXM_CULL_NONE);
         rt_default_depth();
-        vita2d_set_blend_mode_add(0);
         if (depth_copy && texture_error >= 0) {
-            if (!gxr_copy_depth(&source.gxm_tex, c->vertices, c->indices))
+            if (!gxr_copy_depth(&source_tex, c->vertices, c->indices))
                 melee_vita_log_info("[GXCOPY] depth copy draw unavailable");
         } else if (!depth_copy && texture_error >= 0 &&
                    tex_w > 0.0f && tex_h > 0.0f) {
-            if (!gxr_copy_color(&source.gxm_tex, c->vertices, c->indices))
+            if (!gxr_copy_color(&source_tex, c->vertices, c->indices))
                 melee_vita_log_info("[GXCOPY] color copy draw unavailable");
         }
-        sceGxmEndScene(context, NULL, NULL);
+        melee_vgxm_end_target_scene();
         rt_set_viewport(s_render_width, s_render_height, false);
     }
     /* GXCopyTex(clear) clears the rectangle it copied, not the whole frame:
@@ -1590,7 +1479,7 @@ static void exec_copy_impl(const void* payload)
  * their own render target instead: the drawing goes straight into the map. */
 
 typedef struct RqTarget {
-    vita2d_texture* target;
+    MeleeVitaTexture* target;
     u32 width, height;
     u32 clear_color;
     u32 begin;
@@ -1599,7 +1488,7 @@ typedef struct RqTarget {
 static void exec_target(const void* payload)
 {
     const RqTarget* t = payload;
-    SceGxmContext* context = vita2d_get_context();
+    SceGxmContext* context = melee_vgxm_get_context();
 #ifdef MELEE_VITA_RENDER_TRACE
     {
         static u32 logged, window;
@@ -1611,11 +1500,13 @@ static void exec_target(const void* payload)
 #endif
     if (t->begin) {
         if (t->target == NULL || t->target->gxm_rtgt == NULL) return;
-        vita2d_end_drawing();
+        if (s_rendering_internal)
+            melee_vgxm_end_target_scene();
+        else
+            melee_vgxm_end_display_scene();
         s_render_width = t->width;
         s_render_height = t->height;
-        sceGxmBeginScene(context, 0, t->target->gxm_rtgt, NULL, NULL, NULL,
-                         &t->target->gxm_sfc, NULL);
+        melee_vgxm_begin_target_scene(t->target, 0, 0, NULL, NULL, NULL);
         ++g_melee_vita_gxm_state_epoch;
         {
             const f32 hw = (f32) t->width * 0.5f;
@@ -1624,16 +1515,17 @@ static void exec_target(const void* payload)
         }
         sceGxmSetCullMode(context, SCE_GXM_CULL_NONE);
         rt_default_depth();
-        vita2d_set_blend_mode_add(0);
         /* The map starts fully lit; silhouettes darken it. */
-        vita2d_draw_rectangle(0.0f, 0.0f, 960.0f, 544.0f, t->clear_color);
+        melee_vgxm_draw_rect(0.0f, 0.0f, (f32) t->width, (f32) t->height,
+                             t->width, t->height, t->clear_color,
+                             MELEE_VGXM_BLEND_OPAQUE);
     } else {
-        sceGxmEndScene(context, NULL, NULL);
+        melee_vgxm_end_target_scene();
         rt_begin_scene(s_exec_frame->clear_color, 0);
     }
 }
 
-void melee_vita_gxm_begin_target(struct vita2d_texture* target, u32 width, u32 height,
+void melee_vita_gxm_begin_target(struct MeleeVitaTexture* target, u32 width, u32 height,
                                  u32 clear_color)
 {
     RqTarget* t = melee_vita_rq_push(exec_target, sizeof(RqTarget));
@@ -1655,7 +1547,7 @@ void melee_vita_gxm_end_target(void)
     t->begin = 0u;
 }
 
-void melee_vita_gxm_queue_copy(struct vita2d_texture* target, u32 width, u32 height,
+void melee_vita_gxm_queue_copy(struct MeleeVitaTexture* target, u32 width, u32 height,
                                f32 x0, f32 y0, f32 sx, f32 sy, u32 format,
                                int clear)
 {
@@ -1737,25 +1629,26 @@ void melee_vita_gxm_queue_copy_clear(f32 x, f32 y, f32 width, f32 height)
     clear->height = height;
 }
 
-/* ---- legacy vita2d draws ---- */
+/* ---- legacy 2D fallback draws (VitaGXM built-in shaders) ---- */
 
 typedef struct RqLegacy {
     MeleeVitaRenderState state;
     u8 has_state;
     SceGxmPrimitiveType primitive;
-    vita2d_texture* texture;
+    MeleeVitaTexture* texture;
     u32 tint;
-    const void* vertices;
+    const MeleeVgxm2DVertex* vertices;
     u32 count;
 } RqLegacy;
 
-static void apply_render_state(const MeleeVitaRenderState* state)
+static int apply_render_state(const MeleeVitaRenderState* state)
 {
-    SceGxmContext* context = vita2d_get_context();
+    SceGxmContext* context = melee_vgxm_get_context();
     SceGxmDepthFunc function = SCE_GXM_DEPTH_FUNC_ALWAYS;
     SceGxmDepthWriteMode write = SCE_GXM_DEPTH_WRITE_DISABLED;
     u32 line_width = 1;
     u32 point_size = 1;
+    int blend_mode = MELEE_VGXM_BLEND_ALPHA;
     if (state != NULL) {
 #ifdef MELEE_VITA_GX_LEGACY_DEPTH /* legacy path: depth kept off, see gx_render.c */
         if (state->depth_compare) function = depth_function(state->depth_function);
@@ -1763,9 +1656,8 @@ static void apply_render_state(const MeleeVitaRenderState* state)
         if (state->depth_write) write = SCE_GXM_DEPTH_WRITE_ENABLED;
         line_width = state->line_width != 0 ? state->line_width : 1;
         point_size = state->point_size != 0 ? state->point_size : 1;
-        vita2d_set_blend_mode_add(state->additive_blend != 0);
-    } else {
-        vita2d_set_blend_mode_add(0);
+        blend_mode = state->additive_blend != 0
+            ? MELEE_VGXM_BLEND_ADDITIVE : MELEE_VGXM_BLEND_ALPHA;
     }
     sceGxmSetCullMode(context, SCE_GXM_CULL_NONE);
     sceGxmSetFrontDepthFunc(context, function);
@@ -1775,17 +1667,19 @@ static void apply_render_state(const MeleeVitaRenderState* state)
     if (point_size > line_width) line_width = point_size;
     sceGxmSetFrontPointLineWidth(context, line_width);
     sceGxmSetBackPointLineWidth(context, line_width);
+    return blend_mode;
 }
 
 static void exec_legacy(const void* payload)
 {
     const RqLegacy* d = payload;
+    int blend_mode;
     ++g_melee_vita_gxm_state_epoch;
-    apply_render_state(d->has_state ? &d->state : NULL);
-    if (d->texture != NULL)
-        vita2d_draw_array_textured(d->texture, d->primitive, d->vertices, d->count, d->tint);
-    else
-        vita2d_draw_array(d->primitive, d->vertices, d->count);
+    blend_mode = apply_render_state(d->has_state ? &d->state : NULL);
+    melee_vgxm_draw_legacy_array(
+        d->texture != NULL ? &d->texture->gxm_tex : NULL,
+        (u32) d->primitive, d->vertices, d->count,
+        MELEE_VITA_DISPLAY_WIDTH, MELEE_VITA_DISPLAY_HEIGHT, blend_mode);
 }
 
 static RqLegacy* push_legacy(SceGxmPrimitiveType primitive, u32 count,
@@ -1804,7 +1698,7 @@ static void draw_colored(const MeleeVitaScreenVertex* vertices, u32 count,
                          SceGxmPrimitiveType primitive,
                          const MeleeVitaRenderState* state)
 {
-    vita2d_color_vertex* output;
+    MeleeVgxm2DVertex* output;
     RqLegacy* d;
     u32 i;
     if (!s_initialized || vertices == NULL || count == 0) return;
@@ -1813,8 +1707,9 @@ static void draw_colored(const MeleeVitaScreenVertex* vertices, u32 count,
     for (i = 0; i < count; ++i) {
         output[i].x = vertices[i].x;
         output[i].y = vertices[i].y;
-        output[i].z = vertices[i].z;
-        output[i].color = vertices[i].color;
+        output[i].u = 0.0f;
+        output[i].v = 0.0f;
+        output[i].abgr = vertices[i].color;
     }
     d = push_legacy(primitive, count, state);
     if (d != NULL) d->vertices = output;
@@ -1826,7 +1721,7 @@ void melee_vita_gxm_draw_triangles(const MeleeVitaScreenVertex* vertices,
                                    u32 tint,
                                    const MeleeVitaRenderState* state)
 {
-    vita2d_texture* texture;
+    MeleeVitaTexture* texture;
     u32 i;
     if (!s_initialized || vertices == NULL || count < 3) return;
     if (source != NULL && source->chroma_u != NULL)
@@ -1834,15 +1729,15 @@ void melee_vita_gxm_draw_triangles(const MeleeVitaScreenVertex* vertices,
             MELEE_VITA_NATIVE_REASON_THP);
     texture = get_texture(source);
     if (texture != NULL) {
-        vita2d_texture_vertex* output = melee_vita_rq_alloc_gpu(count * sizeof(*output), 16);
+        MeleeVgxm2DVertex* output = melee_vita_rq_alloc_gpu(count * sizeof(*output), 16);
         RqLegacy* d;
         if (output == NULL) return;
         for (i = 0; i < count; ++i) {
             output[i].x = vertices[i].x;
             output[i].y = vertices[i].y;
-            output[i].z = vertices[i].z;
             output[i].u = vertices[i].u;
             output[i].v = vertices[i].v;
+            output[i].abgr = tint;
         }
         d = push_legacy(SCE_GXM_PRIMITIVE_TRIANGLES, count, state);
         if (d != NULL) { d->vertices = output; d->texture = texture; d->tint = tint; }
@@ -1866,7 +1761,7 @@ void melee_vita_gxm_draw_points(const MeleeVitaScreenVertex* vertices,
 }
 
 typedef struct RqOverlay {
-    vita2d_texture* texture;
+    MeleeVitaTexture* texture;
     u32 width;
     u32 height;
     bool fill_width;
@@ -1877,22 +1772,26 @@ static void exec_overlay(const void* payload)
     const RqOverlay* overlay = payload;
     const f32 width = overlay->fill_width
         ? 960.0f : 544.0f * (73.0f / 60.0f);
-    const f32 scale_y = 544.0f / (f32) overlay->height;
-    const f32 scale_x = width / (f32) overlay->width;
     ++g_melee_vita_gxm_state_epoch;
     rt_default_depth();
-    vita2d_set_blend_mode_add(0);
-    vita2d_draw_rectangle(0.0f, 0.0f, 960.0f, 544.0f,
-                          RGBA8(0, 0, 0, 255));
+    if (!overlay->fill_width || overlay->texture == NULL) {
+        melee_vgxm_draw_rect(0.0f, 0.0f, 960.0f, 544.0f,
+                             MELEE_VITA_DISPLAY_WIDTH,
+                             MELEE_VITA_DISPLAY_HEIGHT,
+                             melee_vgxm_rgba8(0, 0, 0, 255),
+                             MELEE_VGXM_BLEND_OPAQUE);
+    }
     if (overlay->texture != NULL) {
-        vita2d_draw_texture_part_scale(
-            overlay->texture, (960.0f - width) * 0.5f, 0.0f,
-            0.0f, 0.0f, (f32) overlay->width, (f32) overlay->height,
-            scale_x, scale_y);
+        melee_vgxm_draw_textured_rect(
+            &overlay->texture->gxm_tex,
+            (960.0f - width) * 0.5f, 0.0f, width, 544.0f,
+            0.0f, 0.0f, 1.0f, 1.0f,
+            MELEE_VITA_DISPLAY_WIDTH, MELEE_VITA_DISPLAY_HEIGHT,
+            0xFFFFFFFFu, MELEE_VGXM_BLEND_OPAQUE);
     }
 }
 
-static void queue_overlay(vita2d_texture* texture, u32 width, u32 height,
+static void queue_overlay(MeleeVitaTexture* texture, u32 width, u32 height,
                           bool fill_width)
 {
     RqOverlay* overlay;
@@ -1907,7 +1806,7 @@ static void queue_overlay(vita2d_texture* texture, u32 width, u32 height,
     overlay->fill_width = fill_width;
 }
 
-void melee_vita_gxm_queue_overlay(vita2d_texture* texture,
+void melee_vita_gxm_queue_overlay(MeleeVitaTexture* texture,
                                   u32 width, u32 height)
 {
     extern int melee_vita_widescreen_active(void);
@@ -1915,7 +1814,7 @@ void melee_vita_gxm_queue_overlay(vita2d_texture* texture,
                   melee_vita_widescreen_active() != 0);
 }
 
-void melee_vita_gxm_queue_overlay_full_width(vita2d_texture* texture,
+void melee_vita_gxm_queue_overlay_full_width(MeleeVitaTexture* texture,
                                              u32 width, u32 height)
 {
     queue_overlay(texture, width, height, true);
@@ -1925,8 +1824,6 @@ void melee_vita_gxm_queue_overlay_full_width(vita2d_texture* texture,
 
 typedef struct RqPresent {
     f32 bar;
-    GxrVertex* vertices;
-    u16* indices;
 } RqPresent;
 
 static void exec_present_impl(const void* payload);
@@ -1941,46 +1838,66 @@ static void exec_present(const void* payload)
 static void exec_present_impl(const void* payload)
 {
     const RqPresent* p = payload;
-    if (p->bar > 0.0f) {
-        ++g_melee_vita_gxm_state_epoch;
-        sceGxmSetCullMode(vita2d_get_context(), SCE_GXM_CULL_NONE);
-        rt_default_depth();
-        vita2d_set_blend_mode_add(0);
-        vita2d_draw_rectangle(0.0f, 0.0f, p->bar + 1.0f, 544.0f, RGBA8(0, 0, 0, 255));
-        vita2d_draw_rectangle(960.0f - p->bar - 1.0f, 0.0f, p->bar + 1.0f, 544.0f, RGBA8(0, 0, 0, 255));
-    }
-    {
-        const u64 end_start = sceKernelGetProcessTimeWide();
-        vita2d_end_drawing();
-        melee_vita_profiler_record_duration(
-            31u, sceKernelGetProcessTimeWide() - end_start);
-    }
+    const u32 black = melee_vgxm_rgba8(0, 0, 0, 255);
     if (s_rendering_internal && s_active_internal_target != NULL) {
-        vita2d_texture* presented_target = s_active_internal_target;
+        MeleeVitaTexture* presented_target = s_active_internal_target;
+        {
+            const u64 end_start = sceKernelGetProcessTimeWide();
+            melee_vgxm_end_target_scene();
+            melee_vita_profiler_record_duration(
+                31u, sceKernelGetProcessTimeWide() - end_start);
+        }
         s_rendering_internal = false;
         s_active_internal_target = NULL;
         s_active_resolution_option = MELEE_VITA_RESOLUTION_NATIVE;
         s_render_width = MELEE_VITA_DISPLAY_WIDTH;
         s_render_height = MELEE_VITA_DISPLAY_HEIGHT;
-        vita2d_start_drawing();
+        melee_vgxm_begin_display_scene();
         ++g_melee_vita_gxm_state_epoch;
-        sceGxmSetCullMode(vita2d_get_context(), SCE_GXM_CULL_NONE);
+        sceGxmSetCullMode(melee_vgxm_get_context(), SCE_GXM_CULL_NONE);
         rt_set_viewport(
             MELEE_VITA_DISPLAY_WIDTH, MELEE_VITA_DISPLAY_HEIGHT, false);
         rt_default_depth();
-        vita2d_set_blend_mode_add(0);
-        vita2d_draw_rectangle(
-            0.0f, 0.0f, (f32) MELEE_VITA_DISPLAY_WIDTH,
-            (f32) MELEE_VITA_DISPLAY_HEIGHT, RGBA8(0, 0, 0, 255));
-        if (p->vertices == NULL || p->indices == NULL ||
-            !gxr_copy_color(
-                &presented_target->gxm_tex, p->vertices, p->indices)) {
-            static u32 logged;
-            if (logged++ < 4u)
-                melee_vita_log_info(
-                    "[GXM] internal EFB presentation draw unavailable");
+        /* Opaque fullscreen upscale directly over the backbuffer (no wasted
+         * fullscreen black clear quad underneath). */
+        melee_vgxm_draw_textured_rect(
+            &presented_target->gxm_tex,
+            0.0f, 0.0f,
+            (f32) MELEE_VITA_DISPLAY_WIDTH, (f32) MELEE_VITA_DISPLAY_HEIGHT,
+            0.0f, 0.0f, 1.0f, 1.0f,
+            MELEE_VITA_DISPLAY_WIDTH, MELEE_VITA_DISPLAY_HEIGHT,
+            0xFFFFFFFFu, MELEE_VGXM_BLEND_OPAQUE);
+        if (p->bar > 0.0f) {
+            melee_vgxm_draw_rect(
+                0.0f, 0.0f, p->bar + 1.0f, 544.0f,
+                MELEE_VITA_DISPLAY_WIDTH, MELEE_VITA_DISPLAY_HEIGHT,
+                black, MELEE_VGXM_BLEND_OPAQUE);
+            melee_vgxm_draw_rect(
+                960.0f - p->bar - 1.0f, 0.0f, p->bar + 1.0f, 544.0f,
+                MELEE_VITA_DISPLAY_WIDTH, MELEE_VITA_DISPLAY_HEIGHT,
+                black, MELEE_VGXM_BLEND_OPAQUE);
         }
-        vita2d_end_drawing();
+        melee_vgxm_end_display_scene();
+    } else {
+        if (p->bar > 0.0f) {
+            ++g_melee_vita_gxm_state_epoch;
+            sceGxmSetCullMode(melee_vgxm_get_context(), SCE_GXM_CULL_NONE);
+            rt_default_depth();
+            melee_vgxm_draw_rect(
+                0.0f, 0.0f, p->bar + 1.0f, 544.0f,
+                MELEE_VITA_DISPLAY_WIDTH, MELEE_VITA_DISPLAY_HEIGHT,
+                black, MELEE_VGXM_BLEND_OPAQUE);
+            melee_vgxm_draw_rect(
+                960.0f - p->bar - 1.0f, 0.0f, p->bar + 1.0f, 544.0f,
+                MELEE_VITA_DISPLAY_WIDTH, MELEE_VITA_DISPLAY_HEIGHT,
+                black, MELEE_VGXM_BLEND_OPAQUE);
+        }
+        {
+            const u64 end_start = sceKernelGetProcessTimeWide();
+            melee_vgxm_end_display_scene();
+            melee_vita_profiler_record_duration(
+                31u, sceKernelGetProcessTimeWide() - end_start);
+        }
     }
 #ifdef MELEE_VITA_UPDATER
     {
@@ -1993,14 +1910,15 @@ static void exec_present_impl(const void* payload)
         /* Diagnostic only: serializes CPU and GPU to measure how long the
          * GPU still needs for the frame after it has been submitted. */
         const u64 finish_start = sceKernelGetProcessTimeWide();
-        sceGxmFinish(vita2d_get_context());
+        sceGxmFinish(melee_vgxm_get_context());
         melee_vita_profiler_record_duration(
             32u, sceKernelGetProcessTimeWide() - finish_start);
     }
 #endif
     {
         const u64 swap_start = sceKernelGetProcessTimeWide();
-        vita2d_swap_buffers();
+        melee_vgxm_end_frame();
+        s_rt_frame_open = 0;
         melee_vita_profiler_record_duration(
             33u, sceKernelGetProcessTimeWide() - swap_start);
     }
@@ -2023,54 +1941,10 @@ void melee_vita_gxm_present(u32 clear_color)
     recorded = &s_frames[s_record];
     p = melee_vita_rq_push_direct(exec_present, sizeof(RqPresent));
     if (p != NULL) {
-        static const u16 quad_indices[6] = { 0, 1, 2, 2, 3, 0 };
         memset(p, 0, sizeof(*p));
         p->bar = melee_vita_widescreen_active()
             ? 0.0f
             : (960.0f - 544.0f * (73.0f / 60.0f)) * 0.5f;
-        if (resolution_scaling_enabled() && !gxr_available()) {
-            recorded->native_reasons |= MELEE_VITA_NATIVE_REASON_READBACK;
-        } else if (resolution_scaling_enabled()) {
-            p->vertices = gxr_alloc_vertices(4u);
-            p->indices = gxr_alloc_indices(6u);
-            if (p->vertices == NULL || p->indices == NULL) {
-                recorded->native_reasons |=
-                    MELEE_VITA_NATIVE_REASON_READBACK;
-                p->vertices = NULL;
-                p->indices = NULL;
-            } else {
-                memset(p->vertices, 0, 4u * sizeof(*p->vertices));
-                p->vertices[0].position[0] = -1.0f;
-                p->vertices[0].position[1] = 1.0f;
-                p->vertices[1].position[0] = 1.0f;
-                p->vertices[1].position[1] = 1.0f;
-                p->vertices[2].position[0] = 1.0f;
-                p->vertices[2].position[1] = -1.0f;
-                p->vertices[3].position[0] = -1.0f;
-                p->vertices[3].position[1] = -1.0f;
-                for (u32 i = 0u; i < 4u; ++i) {
-                    p->vertices[i].position[3] = 1.0f;
-                    p->vertices[i].color[0][0] =
-                    p->vertices[i].color[0][1] =
-                    p->vertices[i].color[0][2] =
-                    p->vertices[i].color[0][3] =
-                    p->vertices[i].color[1][0] =
-                    p->vertices[i].color[1][1] =
-                    p->vertices[i].color[1][2] =
-                    p->vertices[i].color[1][3] = 1.0f;
-                }
-                p->vertices[0].tex[0][0] = 0.0f;
-                p->vertices[0].tex[0][1] = 0.0f;
-                p->vertices[1].tex[0][0] = 1.0f;
-                p->vertices[1].tex[0][1] = 0.0f;
-                p->vertices[2].tex[0][0] = 1.0f;
-                p->vertices[2].tex[0][1] = 1.0f;
-                p->vertices[3].tex[0][0] = 0.0f;
-                p->vertices[3].tex[0][1] = 1.0f;
-                memcpy(
-                    p->indices, quad_indices, sizeof(quad_indices));
-            }
-        }
     }
     native_reasons = effective_native_reasons(recorded->native_reasons);
     if (native_reasons & MELEE_VITA_NATIVE_REASON_COPY)

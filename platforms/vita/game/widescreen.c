@@ -32,11 +32,13 @@ void pc_widescreen_set_scene(bool supported)
 
 void pc_widescreen_update(void) {}
 
-/* Whether the logical framebuffer spans the full Vita screen.  Menus are
- * stretched to fill it; only gameplay scenes widen their projections. */
+/* Whether the logical framebuffer spans the full Vita screen.  Only scenes
+ * that support native widescreen (gameplay) fill 960x544 with widened camera
+ * projections; menus, CSS, SSS, results and cutscenes pillarbox at Melee's
+ * original 73:60 aspect ratio instead of stretching. */
 int melee_vita_widescreen_active(void)
 {
-    return s_mode != 0;
+    return s_mode != 0 && s_supported ? 1 : 0;
 }
 
 /* Horizontal widening of gameplay cameras, independent of the render pass so

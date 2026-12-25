@@ -5,7 +5,7 @@
 #include <dolphin/types.h>
 #include "gxm_resolution.h"
 
-struct vita2d_texture;
+struct MeleeVitaTexture;
 
 typedef struct MeleeVitaScreenVertex {
     f32 x;
@@ -76,12 +76,12 @@ void* melee_vita_rq_push(MeleeVitaRqExec exec, u32 payload_size);
  * ring; for the worker itself and for code that has drained it. */
 void* melee_vita_rq_push_direct(MeleeVitaRqExec exec, u32 payload_size);
 void* melee_vita_rq_alloc_gpu(u32 size, u32 align);
-void melee_vita_gxm_begin_target(struct vita2d_texture* target, u32 width, u32 height,
+void melee_vita_gxm_begin_target(struct MeleeVitaTexture* target, u32 width, u32 height,
                                  u32 clear_color);
 void melee_vita_gxm_end_target(void);
-struct vita2d_texture* melee_vita_gxm_copy_texture(const void* key, u32 width,
-                                                   u32 height, bool* created);
-void melee_vita_gxm_queue_copy(struct vita2d_texture* target, u32 width, u32 height,
+struct MeleeVitaTexture* melee_vita_gxm_copy_texture(const void* key, u32 width,
+                                                     u32 height, bool* created);
+void melee_vita_gxm_queue_copy(struct MeleeVitaTexture* target, u32 width, u32 height,
                                f32 x0, f32 y0, f32 sx, f32 sy, u32 format,
                                int clear);
 void melee_vita_gxm_queue_copy_clear(f32 x, f32 y, f32 width, f32 height);
@@ -92,10 +92,10 @@ void melee_vita_gxm_wait_idle(void);
 void melee_vita_gxm_require_full_resolution(u32 reason);
 u32 melee_vita_gxm_render_width(void);
 u32 melee_vita_gxm_render_height(void);
-void melee_vita_gxm_queue_overlay(struct vita2d_texture* texture,
+void melee_vita_gxm_queue_overlay(struct MeleeVitaTexture* texture,
                                   u32 width, u32 height);
 void melee_vita_gxm_queue_overlay_full_width(
-    struct vita2d_texture* texture, u32 width, u32 height);
+    struct MeleeVitaTexture* texture, u32 width, u32 height);
 void melee_vita_gxm_log_memory(const char* phase);
 
 #endif
