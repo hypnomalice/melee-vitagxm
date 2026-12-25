@@ -11,7 +11,7 @@
 static MeleeVitaOptionsUiSnapshot s_ui_snapshot;
 static MeleeVitaTexture* s_font_tex;
 
-static void ensure_font_texture(void)
+void melee_vita_ui_init(void)
 {
     uint16_t* dst;
     uint32_t stride_u16;
@@ -80,10 +80,7 @@ static void draw_text(float x, float y, float scale, uint32_t abgr, const char* 
     const float ch = (float) VITA_UI_FONT_CELL_H * scale;
     float cx = x;
 
-    if (text == NULL || *text == '\0')
-        return;
-    ensure_font_texture();
-    if (s_font_tex == NULL)
+    if (text == NULL || *text == '\0' || s_font_tex == NULL)
         return;
 
     for (; *text != '\0' && count + 6u <= 96u * 6u; ++text) {
@@ -120,9 +117,8 @@ static void draw_text(float x, float y, float scale, uint32_t abgr, const char* 
     }
 
     if (count > 0u) {
-        melee_vgxm_draw_legacy_array(
+        melee_vgxm_draw_2d_triangles(
             &s_font_tex->gxm_tex,
-            SCE_GXM_PRIMITIVE_TRIANGLES,
             verts, count, 960u, 544u, MELEE_VGXM_BLEND_ALPHA);
     }
 }

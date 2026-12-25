@@ -805,3 +805,44 @@ void melee_vgxm_draw_legacy_array(const SceGxmTexture* tex,
         sceGxmDraw(ctx, prim, SCE_GXM_INDEX_FORMAT_U16, seq, n);
     }
 }
+
+void melee_vgxm_draw_2d_triangles(const SceGxmTexture* tex,
+                                  const MeleeVgxm2DVertex* verts,
+                                  uint32_t count,
+                                  uint32_t pass_w, uint32_t pass_h,
+                                  int blend_mode)
+{
+    SceGxmContext* ctx = vgxm_raw_context();
+    const uint16_t* seq;
+
+    if (!s_bridge_ready || ctx == NULL || verts == NULL || count < 3u ||
+        s_2d_vprog == NULL || s_seq_ibo == NULL)
+        return;
+
+    sceGxmSetVertexProgram(ctx, s_2d_vprog);
+    sceGxmSetFragmentProgram(ctx, select_2d_fprog(blend_mode));
+    sceGxmSetCullMode(ctx, SCE_GXM_CULL_NONE);
+    sceGxmSetFrontPolygonMode(ctx, SCE_GXM_POLYGON_MODE_TRIANGLE_FILL);
+    sceGxmSetBackPolygonMode(ctx, SCE_GXM_POLYGON_MODE_TRIANGLE_FILL);
+    bind_2d_inv_size(ctx, pass_w, pass_h);
+    sceGxmSetFragmentTexture(ctx, 0, tex != NULL ? tex : &s_white_tex);
+
+    seq = (const uint16_t*) vgxm_buffer_ptr(s_seq_ibo);
+    for (uint32_t first = 0u; first < count; first += VGXM_BRIDGE_MAX_SEQ_INDICES) {
+        uint32_t n = count - first;
+        MeleeVgxm2DVertex* vb;
+        if (n > VGXM_BRIDGE_MAX_SEQ_INDICES)
+            n = VGXM_BRIDGE_MAX_SEQ_INDICES;
+        n = (n / 3u) * 3u;
+        if (n == 0u)
+            break;
+        vb = (MeleeVgxm2DVertex*) vgxm_alloc_transient(
+            (size_t) n * sizeof(MeleeVgxm2DVertex), 16u);
+        if (vb == NULL)
+            return;
+        memcpy(vb, verts + first, (size_t) n * sizeof(MeleeVgxm2DVertex));
+        sceGxmSetVertexStream(ctx, 0, vb);
+        sceGxmDraw(ctx, SCE_GXM_PRIMITIVE_TRIANGLES,
+                   SCE_GXM_INDEX_FORMAT_U16, seq, n);
+    }
+}

@@ -1159,6 +1159,7 @@ int melee_vita_gxm_init(void)
     else
         gxs_init();
 #endif
+    melee_vita_ui_init();
     return 0;
 }
 

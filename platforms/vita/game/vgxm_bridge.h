@@ -114,6 +114,13 @@ void melee_vgxm_draw_legacy_array(const SceGxmTexture* tex,
                                   uint32_t count,
                                   uint32_t pass_w, uint32_t pass_h,
                                   int blend_mode);
+/* Copies CPU-resident triangle vertices into VitaGXM's GPU-mapped transient
+ * ring before issuing sceGxmDraw (safe for stack/CPU buffers). */
+void melee_vgxm_draw_2d_triangles(const SceGxmTexture* tex,
+                                  const MeleeVgxm2DVertex* verts,
+                                  uint32_t count,
+                                  uint32_t pass_w, uint32_t pass_h,
+                                  int blend_mode);
 
 typedef struct MeleeVgxmUniform {
     const SceGxmProgramParameter* param;

@@ -54,9 +54,12 @@ typedef struct MeleeVitaOptionsUiSnapshot {
 void melee_vita_ui_set_options_snapshot(const MeleeVitaOptionsUiSnapshot* snap);
 void melee_vita_ui_copy_options_snapshot(MeleeVitaOptionsUiSnapshot* out);
 
+/* Init/shutdown (call outside active GXM scenes). */
+void melee_vita_ui_init(void);
+void melee_vita_ui_shutdown(void);
+
 /* Render-thread draw calls (called at native 960x544 inside exec_present_impl). */
 void melee_vita_ui_render_options(const MeleeVitaOptionsUiSnapshot* snap);
 void melee_vita_ui_render_fps(float fps, float frame_ms, uint8_t mode);
-void melee_vita_ui_shutdown(void);
 
 #endif /* MELEE_VITA_UI_DRAW_H */
