@@ -1,182 +1,202 @@
-# Smash Melee — experimental PS Vita and PS5 ports
+# Smash Melee VitaGXM — PS Vita Port
 
-Native ports of **Super Smash Bros. Melee (NTSC-U 1.02)** to the **PlayStation
-Vita** and the **PlayStation 5**, developed on the
-[`vita-port` branch](https://github.com/zm2283145/melee-Vita/tree/vita-port).
+A **PlayStation Vita** native port of **Super Smash Bros. Melee (NTSC-U 1.02)**
+powered by [**VitaGXM**](https://github.com/hypnomalice/VitaGXM), developed on
+the [`vita-port` branch](https://github.com/hypnomalice/melee-vitagxm/tree/vita-port)
+and forked from [zm2283145/melee-Vita](https://github.com/zm2283145/melee-Vita).
 
-These are not emulators. The game code from
+This is not an emulator. The decompiled game code from
 [doldecomp/melee](https://github.com/doldecomp/melee) and
-[melee-pc](https://github.com/999sian/melee-pc) is compiled for each console,
-and the GameCube platform services are replaced with native input, disc
-access, audio, saves, movie playback and a GX renderer.
+[melee-pc](https://github.com/999sian/melee-pc) is compiled natively for the
+PS Vita's ARM Cortex-A9 CPU, with GameCube platform services replaced by native
+Vita input, disc access, audio, saves, hardware JPEG movie playback, and a
+native `sceGxm` renderer built on `VitaGXM`.
 
-**Both ports are experimental.** Expect slowdowns, visual or audio issues and
-possible crashes. Back up your saves before trying a new build.
-
-| | PS Vita | PS5 |
-| --- | --- | --- |
-| Status | Releases on GitHub (current: **0.8.15**) | New; builds from CI |
-| Renderer | GX → GXM, shaders built with vitaShaRK | GX → OpenGL 4.6 ([ps5-opengl](https://github.com/blackbearreloaded/ps5-opengl), Mesa over AGC) |
-| Performance | Varies by scene; not locked | 60 fps menus; matches near 60 |
-| Controllers | Built-in controls, 1 player | Up to 4 DualSense pads |
-| Resolution | Scaled internal resolution, 960×544 output | Up to 4K render and 4K output |
-| Docs | [PS Vita](#ps-vita) below | [platforms/ps5/README.md](platforms/ps5/README.md) |
+**This port is experimental.** Expect performance variations, visual or audio
+issues, and possible crashes while work is ongoing. Back up your saves before
+trying a new build.
 
 You need your own legally obtained, **uncompressed** Melee NTSC-U 1.02 disc
-image (`GALE01`), named `GALE01.iso`, on either console. Other regions,
-revisions and compressed RVZ/CISO images are not supported. No game data or
-proprietary console module is distributed with this project, and you do not
-need a disc image to compile.
+image (`GALE01`), named `GALE01.iso`. Other regions, revisions, and compressed
+RVZ/CISO images are not supported. No game data or proprietary console module
+is distributed with this project, and you do not need a disc image to compile.
 
 ---
 
-## PS Vita
+## What's Changed & Added in This Fork
 
-### Requirements
+- **Pure-MIT `VitaGXM` Renderer (Zero `libvita2d`):** Replaced `libvita2d` and
+  the `--wrap=sceGxmBeginScene` / `--wrap=sceGxmCreateRenderTarget` linker
+  hacks with [**VitaGXM**](https://github.com/hypnomalice/VitaGXM) through
+  [`vgxm_bridge.c`](platforms/vita/game/vgxm_bridge.c) (32 MiB CDRAM pool,
+  16 MiB LPDDR pool, explicit depth `FORCE_STORE` / `FORCE_LOAD` scene control,
+  precompiled pure-MIT 2D pipelines, thread-safe GPU memory/frame locking, and
+  removal of the redundant fullscreen black clear quad before internal-resolution
+  upscaling).
+- **Fast Cached Shader Uniforms:** Pre-resolved uniform buffer offsets and
+  direct `memcpy` writes in [`gx_render.c`](platforms/vita/game/gx_render.c),
+  eliminating per-draw `sceGxmSetUniformDataF` driver overhead and repeated
+  fragment parameter scans.
+- **Optional `libshacccg.suprx`:** Runtime shader compilation via `vitaShaRK`
+  is now optional. If `ur0:data/libshacccg.suprx` is not installed, the GPU
+  renderer still boots directly from the bundled precompiled shader cache
+  (`app0:shadercache/warm5.bin`, 2,588 `.gxp` shaders). Installing
+  `libshacccg.suprx` remains optional for compiling newly encountered shaders
+  on demand.
+- **True Native 16:9 Gameplay + Clean 4:3 Menu Pillarboxing:** Fixed widescreen
+  stretching on non-widescreen scenes in
+  [`widescreen.c`](platforms/vita/game/widescreen.c). Supported gameplay modes
+  (`VS`, `Sudden Death`, `Training`) render in native 16:9 with widened camera
+  projections, while title screens, menus, character/stage select, and results
+  render cleanly pillarboxed at Melee's native 73:60 aspect ratio with crisp
+  960×544 borders.
+- **GameCube-Calibrated Analog Sticks & Ergonomic Defaults:**
+  - Calibrated Vita's short-throw analog sticks onto GameCube's exact `[0, 80]`
+    radius (`10.0` main / `14.0` C-stick deadzone, `110.0` outer saturation,
+    1:1 linear response) with `PADClamp` / `PADClampCircle` support in
+    [`pad_stick.h`](platforms/vita/game/pad_stick.h) so tilts, dash-dancing,
+    cardinals, and diagonals behave like a GameCube controller.
+  - Updated default Vita bindings to a GameCube-inspired layout (attack,
+    special, jump, grab/light-shield on `L`, hard shield on `R`), saved
+    independently to `ux0:data/melee/control-settings-vitagxm.bin` so upstream
+    bindings are untouched.
+- **Full Vita Clocks at Startup:** Requests `444 MHz ARM` / `222 MHz Bus` /
+  `222 MHz GPU` / `166 MHz Xbar` on boot in
+  [`main.c`](platforms/vita/game/main.c).
+- **Side-by-Side Install & Parallel WSL Build Pipeline:** Uses Title ID
+  **`MLVGXM001`** (**Smash Melee VitaGXM**) so it can be installed alongside
+  upstream `MLVITA002` while sharing `ux0:data/melee/GALE01.iso` and saves.
+  Adds [`platforms/vita/build-wsl.sh`](platforms/vita/build-wsl.sh) for fast
+  parallel Linux/WSL builds and host unit tests.
+
+---
+
+## Requirements
 
 - A homebrew-enabled PS Vita with HENkaku/taiHEN and **Enable Unsafe
-  Homebrew** turned on, plus [VitaShell](https://github.com/TheOfficialFloW/VitaShell)
-  to install VPKs and copy files.
-- The Vita runtime shader compiler **`libshacccg.suprx`** at
-  **`ur0:data/libshacccg.suprx`**. It is not included. Get it from your own
-  Vita software using the usual homebrew setup guides.
+  Homebrew** turned on, plus
+  [VitaShell](https://github.com/TheOfficialFloW/VitaShell) to install VPKs and
+  copy files.
 - Your `GALE01.iso`, plus free space on `ux0:` for the image (1,459,978,240
-  bytes, about 1.36 GiB), the app, saves and the shader cache.
+  bytes, about 1.36 GiB), the app, saves, and shader cache.
+- *(Optional)* The Vita runtime shader compiler **`libshacccg.suprx`** at
+  **`ur0:data/libshacccg.suprx`**. Not required to boot or play using the
+  bundled precompiled shader cache, but recommended if you want uncached
+  shaders to compile on demand. It is not included.
 
-The Release VPK does **not** need VitaDebugger, its kernel companion or
-kubridge, and contains no DebugNet logger or GDB server.
+Release VPKs do **not** need VitaDebugger, its kernel companion, or kubridge,
+and contain no DebugNet logger or GDB server.
 
-### Install and run
+## Install and Run
 
-1. Download `SmashMeleevita-<version>.vpk` from a **published release** in
-   [Releases](https://github.com/zm2283145/melee-Vita/releases).
-2. Install it with VitaShell. It uses title ID **`MLVITA002`** and appears as
-   **Smash Melee Vita** in LiveArea.
-3. Copy your disc image to **`ux0:data/melee/GALE01.iso`**. Check that the
-   shader compiler is in place.
+1. Build `SmashMeleeVitaGXM.vpk` (or download a build from
+   [Releases](https://github.com/hypnomalice/melee-vitagxm/releases) when
+   published).
+2. Install it with VitaShell. It uses Title ID **`MLVGXM001`** and appears as
+   **Smash Melee VitaGXM** in LiveArea (installs side-by-side with upstream
+   `MLVITA002`).
+3. Copy your disc image to **`ux0:data/melee/GALE01.iso`**.
 4. Launch the LiveArea bubble. The game reads that fixed path; there is no disc
    picker.
 
-This is the full-game VPK, not the older `MLVITA001` diagnostic viewer.
+## Controls
 
-### Controls
+The built-in controls act as GameCube controller port 1, with GameCube-calibrated
+linear stick scaling (`[0, 80]` radius).
 
-The built-in controls act as GameCube controller port 1.
-
-| PS Vita | GameCube / use |
+| PS Vita | GameCube / Use |
 | --- | --- |
-| Left stick | Main stick |
-| Right stick | C-stick |
+| Left stick | Main stick (calibrated 1:1 linear) |
+| Right stick | C-stick (calibrated 1:1 linear) |
 | D-pad | D-pad |
-| Cross / Circle | A / B |
-| Square / Triangle | X / Y (jump) |
-| L / R | L / R triggers (shield; full press only) |
-| Select | Z (grab) |
-| Start | Start / pause |
+| Cross | A (Attack) |
+| Square | B (Special) |
+| Circle / Triangle | X / Y (Jump) |
+| L | Z (Grab on press / Light Shield on hold) |
+| R | R trigger (Hard Shield / Air Dodge / Tech) |
+| Select | L trigger (Secondary Shield / Menu L) |
+| Start | Start / Pause |
 
-Touch controls, rumble, external controllers and more than one human player
+Touch controls, rumble, external controllers, and more than one human player
 are not supported on Vita. Open **Options → Vita Options** to change the menu
-and gameplay render resolution or remap buttons. The settings persist.
+and gameplay render resolution or remap buttons. Custom bindings persist to
+`ux0:data/melee/control-settings-vitagxm.bin`.
 
-### Shader compilation and stutter
+## Shader Cache
 
-New characters, stages, menus and effects compile shaders the first time they
-appear, which causes stutter. Compiled shaders are cached in
-`ux0:data/melee/shadercache/`, so scenes get smoother as you play. Keep the
-cache when updating unless release notes say otherwise.
+The VPK bundles a precompiled shader cache (`app0:shadercache/warm5.bin`). When
+`libshacccg.suprx` is present, any newly encountered shaders are compiled on
+first appearance and cached to `ux0:data/melee/shadercache/` so subsequent runs
+stay smooth. Keep the cache when updating unless release notes say otherwise.
 
-### Saves
+## Saves
 
-The virtual memory card lives in **`ux0:data/melee/save/`**. Back up that
-folder with the game closed, especially before updating. Dolphin `.gci` files
-in `save/import/` are imported at boot, and game saves are exported to
-`save/export/`. Don't change those files while the game is running.
+The virtual memory card lives in **`ux0:data/melee/save/`** (shared with
+upstream `MLVITA002`). Back up that folder with the game closed, especially
+before updating. Dolphin `.gci` files in `save/import/` are imported at boot,
+and game saves are exported to `save/export/`. Don't change those files while
+the game is running.
 
-### Hidden Debug Tools
+## Hidden Debug Tools
 
 Release builds include a hidden, session-only version of Melee's developer
 tools. In **Options**, press **Up, Up, Down, Down, Left, Right, Left, Right,
 Select** on the D-pad to reveal **DEBUG TOOLS**. It disappears again when the
 game closes and never writes an unlock to the memory card.
 
-Inside, use the D-pad to move and change values, Cross to select and Circle to
-go back. Save-data, memory-card, raw memory and unsupported GameCube hardware
+Inside, use the D-pad to move and change values, Cross to select, and Circle to
+go back. Save-data, memory-card, raw memory, and unsupported GameCube hardware
 options are shown but disabled. To leave a debug match, press Start, then hold
 L and R and press Cross. See the
 [Debug Tools Guide](platforms/vita/DEBUG-TOOLS.md) for the item spawner, debug
-camera, collision overlays and match shortcuts.
+camera, collision overlays, and match shortcuts.
 
-### Building
+## Building
 
-See the [Vita build instructions](platforms/vita/README.md) for the toolchain
-and dependencies. The normal build is:
+See the [Vita build instructions](platforms/vita/README.md) for toolchain
+details. On Linux or WSL (with a hard-float VitaSDK and `libVitaGXM.a`
+installed in the local sysroot):
 
-```powershell
-.\platforms\vita\build-full.ps1 -Configuration Release
+```bash
+./platforms/vita/build-wsl.sh
 ```
 
-The output is `build-vita/full/SmashMeleevita.vpk`. Release builds are
-optimized and have no logging, debugger support or debug symbols. The
-**Vita build and draft release** workflow builds every push to `vita-port`
-and drafts a release, with both the Vita VPK and the PS5 build, when the shared version in `platforms/vita/version.json` is bumped.
+The output VPK is `build-vita/wsl/SmashMeleeVitaGXM.vpk` (Title ID
+`MLVGXM001`).
 
----
-
-## PS5
-
-A native homebrew folder title for jailbroken PS5 consoles. It has been
-tested on firmware 13.60 with kstuff, etaHEN and ShadowMountPlus.
-
-- **What you need:** a PS5 that runs homebrew folder titles, an FTP payload
-  (port 2121) and your `GALE01.iso`.
-- **Install:** copy the `PPSA99701` folder to `/data/homebrew/PPSA99701`, and
-  put your disc image at `/data/homebrew/PPSA99701/GALE01.iso`.
-- **Get a build:** download `SmashMeleePS5-<version>.zip` from a published
-  release, use a CI artifact from the Actions tab, or build it yourself on
-  Linux/WSL. PS5 and Vita releases share one version number.
-- **Features:** up to 4 controllers (each signed in to a PS5 user), a **PS5
-  Options** menu with button remapping, render resolution up to 4K and video
-  output at 1080p/1440p/4K, and the same hidden debug menu. On PS5, Select is
-  the left half of the touch pad.
-
-Full requirements, controls, install steps and build instructions are in
-**[platforms/ps5/README.md](platforms/ps5/README.md)**.
-
----
-
-## Bugs and issue reports
+## Bugs and Issue Reports
 
 Please report problems in
-[GitHub Issues](https://github.com/zm2283145/melee-Vita/issues). Check for an
-existing report first, then include:
+[GitHub Issues](https://github.com/hypnomalice/melee-vitagxm/issues). Check for
+an existing report first, then include:
 
-- the console (Vita or PS5), the release or commit ID, and the firmware and
-  plugins/payloads you use;
-- the game mode, characters and stage;
-- clear steps to reproduce, what you expected, and whether it happens again
-  once shaders are cached.
+- the commit ID or build version, Vita firmware, and installed plugins;
+- the game mode, characters, and stage;
+- whether `libshacccg.suprx` is installed and what resolution settings you use;
+- clear steps to reproduce and what you expected.
 
 Screenshots or a short video help. Never attach your disc image, game assets,
-proprietary modules or personal information.
+proprietary modules, or personal information.
 
 ## Scope
 
-Online play and rollback are not implemented on either console. The desktop
-launcher, settings overlay, custom soundtrack streaming and PC cheat toggles
-are PC-only. The inherited [PC README](README-PC.md) and [roadmap](ROADMAP.md)
-describe the upstream PC project, not promises for these ports.
+Online play and rollback are not implemented on Vita. The desktop launcher,
+settings overlay, custom soundtrack streaming, and PC cheat toggles are
+PC-only. The inherited [PC README](README-PC.md) and [roadmap](ROADMAP.md)
+describe the upstream PC project, not promises for this Vita port.
 
-## Credits and licensing
+## Credits and Licensing
 
-Thanks to the Melee decompilation and melee-pc contributors, aurora, VitaSDK,
-vita2d, vitaShaRK, SceShaccCgExt, the Vita homebrew community, and the
-ps5-payload-sdk, ps5-native-app-boilerplate and ps5-opengl projects. The
-updated LiveArea artwork is by Reddit user
-[u/cool_pain_6315](https://www.reddit.com/user/cool_pain_6315/). The PS5
-home-screen art and music are original to this port. The Vita VPK includes
-five alternate Giga Bowser costume archives from the supplied mod pack.
+Thanks to the [doldecomp/melee](https://github.com/doldecomp/melee) and
+[melee-pc](https://github.com/999sian/melee-pc) contributors,
+[zm2283145/melee-Vita](https://github.com/zm2283145/melee-Vita),
+[VitaGXM](https://github.com/hypnomalice/VitaGXM), aurora, VitaSDK, vitaShaRK,
+SceShaccCgExt, and the Vita homebrew community. The LiveArea artwork is by
+Reddit user [u/cool_pain_6315](https://www.reddit.com/user/cool_pain_6315/).
+The VPK includes five alternate Giga Bowser costume archives from the supplied
+mod pack.
 
-This project is not affiliated with Nintendo, HAL Laboratory or Sony. Read
+This project is not affiliated with Nintendo, HAL Laboratory, or Sony. Read
 [LICENSE.md](LICENSE.md) and [COPYING](COPYING) before redistributing. The
 port code and third-party components have their own licenses; the decompiled
 game code is not covered by the port's GPL license.
