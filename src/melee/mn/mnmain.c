@@ -22,6 +22,7 @@
 #include "mnsound.h"
 #include "mnsoundtest.h"
 #include "mnvitadebug.h"
+#include "mnvitaoptions.h"
 #include "mnvibration.h"
 #include "types.h"
 #if defined(TARGET_VITA) && defined(MELEE_VITA_RUNTIME_RESOLUTION_MENU)
@@ -843,32 +844,76 @@ enum {
     "L/R PAGE   STICK/D-PAD MOVE   X REMAP   O CLOSE"
 #endif
 
+#if defined(TARGET_VITA) && defined(MELEE_VITA_RUNTIME_RESOLUTION_MENU)
+#include <sysdolphin/baselib/dobj.h>
+#include <sysdolphin/baselib/mobj.h>
+#include <sysdolphin/baselib/tobj.h>
+#include "vita_options_pill.h"
+#include "vita_options_preview.h"
+
+static HSD_ImageDesc mn_VitaOptionsPillDesc;
+static HSD_ImageDesc mn_VitaOptionsPreviewDesc;
+
+static void mn_VitaApplyOptionsPillTexture(HSD_JObj* jobj)
+{
+    HSD_DObj* dobj;
+    HSD_TObj* tobj;
+    if (jobj == NULL) return;
+    DP_SET(mn_VitaOptionsPillDesc.image_ptr, (void*) mn_VitaOptionsPillTex);
+    mn_VitaOptionsPillDesc.width = 176;
+    mn_VitaOptionsPillDesc.height = 30;
+    mn_VitaOptionsPillDesc.format = GX_TF_IA4;
+    mn_VitaOptionsPillDesc.mipmap = 0;
+    mn_VitaOptionsPillDesc.minLOD = 0.0F;
+    mn_VitaOptionsPillDesc.maxLOD = 0.0F;
+    for (dobj = HSD_JObjGetDObj(jobj); dobj != NULL; dobj = dobj->next) {
+        if (dobj->mobj == NULL) continue;
+        for (tobj = dobj->mobj->tobj; tobj != NULL; tobj = tobj->next) {
+            if (tobj->imagedesc != NULL) {
+                tobj->imagedesc = &mn_VitaOptionsPillDesc;
+                return;
+            }
+        }
+    }
+}
+
+static void mn_VitaApplyPreviewTextureRec(HSD_JObj* jobj)
+{
+    HSD_DObj* dobj;
+    HSD_TObj* tobj;
+    if (jobj == NULL) return;
+    if ((jobj->flags & JOBJ_HIDDEN) == 0) {
+        for (dobj = HSD_JObjGetDObj(jobj); dobj != NULL; dobj = dobj->next) {
+            if (dobj->mobj == NULL) continue;
+            for (tobj = dobj->mobj->tobj; tobj != NULL; tobj = tobj->next) {
+                if (tobj->imagedesc != NULL &&
+                    tobj->imagedesc->width == 128 &&
+                    tobj->imagedesc->height == 104 &&
+                    tobj->imagedesc->format == GX_TF_I4)
+                {
+                    DP_SET(mn_VitaOptionsPreviewDesc.image_ptr,
+                           (void*) mn_VitaOptionsPreviewTex);
+                    mn_VitaOptionsPreviewDesc.width = 128;
+                    mn_VitaOptionsPreviewDesc.height = 104;
+                    mn_VitaOptionsPreviewDesc.format = GX_TF_I4;
+                    mn_VitaOptionsPreviewDesc.mipmap = 0;
+                    mn_VitaOptionsPreviewDesc.minLOD = 0.0F;
+                    mn_VitaOptionsPreviewDesc.maxLOD = 0.0F;
+                    tobj->imagedesc = &mn_VitaOptionsPreviewDesc;
+                    return;
+                }
+            }
+        }
+    }
+    mn_VitaApplyPreviewTextureRec(jobj->child);
+    mn_VitaApplyPreviewTextureRec(jobj->next);
+}
+#endif
+
 static void mn_VitaCreateOptionsLabel(MainMenuData* data)
 {
-    static Vec3 const origin = { 0.0f, 0.0f, 0.0f };
-    Vec3 position;
-    HSD_Text* label;
-    u8 unlocked_index;
-
-    if (data->vita_options_label != NULL ||
-        data->menu_kind != MENU_KIND_SETTINGS)
-    {
-        return;
-    }
-
-    unlocked_index = mn_80229A04(MENU_KIND_SETTINGS, SEL_SETTINGS_DISPLAY);
-    lb_8000B1CC(data->tree[mn_803EAE68[unlocked_index]], (Vec3*) &origin,
-                &position);
-    label = HSD_SisLib_803A6754(0, mn_804D6BB4);
-    label->font_size.x = 0.023f;
-    label->font_size.y = 0.045f;
-    label->pos_x = position.x - 4.0f;
-    label->pos_y = -position.y - 0.5f;
-    label->pos_z = position.z;
-    label->default_alignment = 0;
-    label->text_color = (GXColor){ 0xE0, 0xB8, 0x60, 0xFF };
-    HSD_SisLib_803A6B98(label, 0.0f, 0.0f, MN_PLATFORM_OPTIONS_TITLE);
-    data->vita_options_label = label;
+    /* Native Vita Options pill texture replaces the old floating debug label. */
+    (void) data;
 }
 
 static char const* mn_VitaResolutionScaleName(int option)
@@ -1672,6 +1717,13 @@ void mn_80229F60(HSD_GObj* gp, HSD_JObj* root, MainMenuSelection selection)
     mn_8022F3D8(jobj, 0x12, TOBJ_MASK);
     mn_8022F3D8(jobj, 0x13, TOBJ_MASK);
     HSD_JObjAnim(jobj);
+#if defined(TARGET_VITA) && defined(MELEE_VITA_RUNTIME_RESOLUTION_MENU)
+    if (flow->cur_menu == MENU_KIND_SETTINGS &&
+        selection == SEL_SETTINGS_DISPLAY)
+    {
+        mn_VitaApplyOptionsPillTexture(jobj);
+    }
+#endif
     new_var = mn_8022F298(sp54[0]);
     HSD_JObjReqAnimAll(sp54[0], mn_803EB360[1].start_frame +
                                     (new_var - mn_803EB360[0].start_frame));
@@ -1726,6 +1778,13 @@ void mn_8022A440(HSD_GObj* gp, HSD_JObj* root, MainMenuSelection selection)
     mn_8022F3D8(r29, 0x12, TOBJ_MASK);
     mn_8022F3D8(r29, 0x13, TOBJ_MASK);
     HSD_JObjAnim(r29);
+#if defined(TARGET_VITA) && defined(MELEE_VITA_RUNTIME_RESOLUTION_MENU)
+    if (flow->cur_menu == MENU_KIND_SETTINGS &&
+        selection == SEL_SETTINGS_DISPLAY)
+    {
+        mn_VitaApplyOptionsPillTexture(r29);
+    }
+#endif
     f = mn_8022F298(sp24[0]);
     HSD_JObjReqAnimAll(sp24[0], (f - mn_803EB360[1].start_frame) +
                                     mn_803EB360[0].start_frame);
@@ -1878,6 +1937,13 @@ void mn_8022ADD8(HSD_GObj* gp, bool selection_changed)
                 HSD_JObjReqAnimAll(jobj, GetAnimStartFrame(anim_loop));
             }
             mn_8022ED6C(jobj, anim_loop);
+#if defined(TARGET_VITA) && defined(MELEE_VITA_RUNTIME_RESOLUTION_MENU)
+            if (data->menu_kind == MENU_KIND_SETTINGS &&
+                data->hovered_selection == SEL_SETTINGS_DISPLAY)
+            {
+                mn_VitaApplyPreviewTextureRec(jobj);
+            }
+#endif
         }
         break;
     }
@@ -2259,7 +2325,7 @@ HSD_GObj* mn_8022B3A0(u8 state)
             if (menu_kind == MENU_KIND_SETTINGS &&
                 i == SEL_SETTINGS_DISPLAY)
             {
-                HSD_JObjSetFlagsAll(cursor_parts[1], JOBJ_HIDDEN);
+                mn_VitaApplyOptionsPillTexture(cursor_parts[1]);
             }
 #endif
             if (i == hovered_selection) {
@@ -2303,6 +2369,13 @@ HSD_GObj* mn_8022B3A0(u8 state)
     }
     HSD_JObjReqAnimAll(hover_jobj, hover_anim->start_frame);
     HSD_JObjAnimAll(hover_jobj);
+#if defined(TARGET_VITA) && defined(MELEE_VITA_RUNTIME_RESOLUTION_MENU)
+    if (user_data->menu_kind == MENU_KIND_SETTINGS &&
+        user_data->hovered_selection == SEL_SETTINGS_DISPLAY)
+    {
+        mn_VitaApplyPreviewTextureRec(hover_jobj);
+    }
+#endif
 
     mn_80229A7C(user_data, user_data->menu_kind, user_data->hovered_selection);
     return gobj;
@@ -3141,7 +3214,7 @@ void mn_8022D104(HSD_GObj* gp)
         case SEL_SETTINGS_DISPLAY:
             sfxForward();
 #if defined(TARGET_VITA) && defined(MELEE_VITA_RUNTIME_RESOLUTION_MENU)
-            mn_VitaOptionsOpen();
+            mnVitaOptions_Enter(gp);
 #else
             mnDeflicker_8024A6C4(1);
             HSD_GObjFree(gp);

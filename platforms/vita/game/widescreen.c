@@ -7,6 +7,7 @@
  * scene is shown at Melee's original 73:60 display aspect, pillarboxed. */
 #include <pc/widescreen.h>
 #include <pc/pc.h>
+#include "vita_options.h"
 
 #include <math.h>
 #include <sysdolphin/baselib/cobj.h>
@@ -19,6 +20,50 @@
 
 static int s_mode = 1;
 static bool s_supported;
+static uint8_t s_scene_kind = 0xFFu;
+
+/* Match src/melee/gm/types.h GameSceneKind values without pulling in game headers. */
+#define VITA_GS_VS 2u
+#define VITA_GS_SUDDEN_DEATH 3u
+#define VITA_GS_TRAINING 4u
+#define VITA_GS_MOVIE_OPENING 28u
+#define VITA_GS_MOVIE_END 29u
+#define VITA_GS_MOVIE_HOWTO 30u
+#define VITA_GS_MOVIE_OMAKE15 31u
+#define VITA_GS_PROG_SCAN 40u
+
+void melee_vita_widescreen_refresh_scene(void)
+{
+    const int aspect = melee_vita_options_aspect_mode();
+    if (aspect == MELEE_VITA_ASPECT_4_3_CLASSIC) {
+        s_mode = 0;
+        s_supported = false;
+        return;
+    }
+    s_mode = 1;
+    if (s_scene_kind == 0xFFu) {
+        s_supported = false;
+        return;
+    }
+    if (aspect == MELEE_VITA_ASPECT_16_9_GAMEPLAY) {
+        s_supported = (s_scene_kind == VITA_GS_VS ||
+                       s_scene_kind == VITA_GS_SUDDEN_DEATH ||
+                       s_scene_kind == VITA_GS_TRAINING);
+        return;
+    }
+    /* MELEE_VITA_ASPECT_16_9_FULL: native 16:9 everywhere except 4:3 FMVs & prog-scan. */
+    s_supported = (s_scene_kind != VITA_GS_MOVIE_OPENING &&
+                   s_scene_kind != VITA_GS_MOVIE_END &&
+                   s_scene_kind != VITA_GS_MOVIE_HOWTO &&
+                   s_scene_kind != VITA_GS_MOVIE_OMAKE15 &&
+                   s_scene_kind != VITA_GS_PROG_SCAN);
+}
+
+void melee_vita_widescreen_set_scene_kind(uint8_t scene_kind)
+{
+    s_scene_kind = scene_kind;
+    melee_vita_widescreen_refresh_scene();
+}
 
 void pc_widescreen_set_mode(int mode)
 {

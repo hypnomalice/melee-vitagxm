@@ -4,6 +4,7 @@
 
 #include "pad_vita.h"
 #include "pad_stick.h"
+#include "vita_options.h"
 #include "../vita_log.h"
 
 #include <psp2/ctrl.h>
@@ -199,11 +200,16 @@ static void fill_status(PADStatus* status, const SceCtrlData* vita, const SceCtr
 {
     int i;
     const SceCtrlData* stick_src = (analog != NULL) ? analog : vita;
+    const float main_dz = (float) melee_vita_options_stick_deadzone();
+    const float c_dz = main_dz + 4.0f;
+    const float sens = (float) melee_vita_options_stick_sensitivity();
     status->err = PAD_ERR_NONE;
-    melee_vita_calibrate_stick(
-        stick_src->lx, stick_src->ly, &status->stickX, &status->stickY, false);
-    melee_vita_calibrate_stick(
-        stick_src->rx, stick_src->ry, &status->substickX, &status->substickY, true);
+    melee_vita_calibrate_stick_ex(
+        stick_src->lx, stick_src->ly, &status->stickX, &status->stickY,
+        false, main_dz, sens);
+    melee_vita_calibrate_stick_ex(
+        stick_src->rx, stick_src->ry, &status->substickX, &status->substickY,
+        true, c_dz, sens);
 
     if (vita->buttons & SCE_CTRL_LEFT) status->button |= PAD_BUTTON_LEFT;
     if (vita->buttons & SCE_CTRL_RIGHT) status->button |= PAD_BUTTON_RIGHT;
@@ -363,13 +369,39 @@ bool melee_vita_pad_set_mapping(int physical_button, int action)
 {
     if (!melee_vita_pad_mapping_assign(s_mapping, physical_button, action))
         return false;
+    melee_vita_options_mut()->control_preset =
+        melee_vita_pad_detect_preset(s_mapping);
+    melee_vita_options_save();
     pad_config_save();
     return true;
+}
+
+int melee_vita_pad_get_preset(void)
+{
+    return (int) melee_vita_pad_detect_preset(s_mapping);
+}
+
+void melee_vita_pad_apply_preset(int preset)
+{
+    if (preset == MELEE_VITA_PRESET_GC_ARC) {
+        melee_vita_pad_mapping_gc_arc(s_mapping);
+    } else if (preset == MELEE_VITA_PRESET_ERGONOMIC) {
+        melee_vita_pad_mapping_defaults(s_mapping);
+    } else {
+        return;
+    }
+    melee_vita_options_mut()->control_preset =
+        melee_vita_pad_detect_preset(s_mapping);
+    melee_vita_options_save();
+    pad_config_save();
 }
 
 void melee_vita_pad_reset_mapping(void)
 {
     melee_vita_pad_mapping_defaults(s_mapping);
+    melee_vita_options_mut()->control_preset =
+        (uint8_t) MELEE_VITA_PRESET_ERGONOMIC;
+    melee_vita_options_save();
     pad_config_save();
 }
 

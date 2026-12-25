@@ -87,6 +87,9 @@ void melee_vgxm_end_target_scene(void);
 
 /* Thread-safe texture and offscreen render target management. */
 MeleeVitaTexture* melee_vgxm_texture_create(uint32_t width, uint32_t height);
+MeleeVitaTexture* melee_vgxm_texture_create_ex(uint32_t width, uint32_t height,
+                                               uint32_t layout, int swizzled,
+                                               uint32_t mip_count);
 MeleeVitaTexture* melee_vgxm_target_create(uint32_t width, uint32_t height,
                                            uint32_t scenes_per_frame,
                                            int with_depth);

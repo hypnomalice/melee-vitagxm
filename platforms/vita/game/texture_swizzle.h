@@ -3,6 +3,7 @@
 #define MELEE_VITA_TEXTURE_SWIZZLE_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 /* SceGxm swizzled textures store texels in Morton (Z) order: y occupies the

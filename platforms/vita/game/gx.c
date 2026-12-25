@@ -1209,6 +1209,25 @@ static void fill_gxr_draw(GxrDraw* draw)
         draw->depth_compare = 0;
         draw->depth_write = 0;
     }
+    /* Elide no-op alpha > 0 discard when depth is not written and blending
+     * multiplies source by SRCALPHA against INVSRCALPHA or ONE: zero-alpha
+     * fragments already leave color and alpha unchanged, and removing discard
+     * avoids PowerVR TBDR punch-through overhead. */
+    if (!draw->depth_write &&
+        draw->blend_mode == GX_BM_BLEND &&
+        draw->blend_src == GX_BL_SRCALPHA &&
+        (draw->blend_dst == GX_BL_INVSRCALPHA ||
+         draw->blend_dst == GX_BL_ONE) &&
+        draw->key.alpha_op == GX_AOP_AND) {
+        for (u32 ac = 0; ac < 2u; ++ac) {
+            if ((draw->key.alpha_comp[ac] == GX_GREATER ||
+                 draw->key.alpha_comp[ac] == GX_NEQUAL) &&
+                draw->key.alpha_ref[ac] == 0u) {
+                draw->key.alpha_comp[ac] = GX_ALWAYS;
+                draw->key.alpha_ref[ac] = 0u;
+            }
+        }
+    }
     memcpy(draw->registers, s_gx.tev_registers_f, sizeof(draw->registers));
     memcpy(draw->konst, s_gx.tev_kcolors_f, sizeof(draw->konst));
 #ifdef MELEE_VITA_RENDER_TRACE

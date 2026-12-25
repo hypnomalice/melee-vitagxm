@@ -14,6 +14,8 @@ int melee_vita_pad_get_mapping(int physical_button);
 int melee_vita_pad_get_physical_button_for_action(int action);
 int melee_vita_pad_physical_button_from_raw(uint32_t raw_buttons);
 bool melee_vita_pad_set_mapping(int physical_button, int action);
+int melee_vita_pad_get_preset(void);
+void melee_vita_pad_apply_preset(int preset);
 void melee_vita_pad_reset_mapping(void);
 
 #endif

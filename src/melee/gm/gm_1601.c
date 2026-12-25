@@ -2332,6 +2332,9 @@ bool gm_80164600(void)
     u16* stage_unlock_mask = gmMainLib_8015EDA4();
     int i;
 
+    if (pc_is_unlock_all_enabled()) {
+        return true;
+    }
     for (i = 0; i < NUM_UNLOCKABLE_STAGES; i++) {
         if (!(*stage_unlock_mask & (1LL << i))) {
             return false;

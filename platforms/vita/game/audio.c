@@ -75,8 +75,10 @@ static int s_audio_port = -1;
  * at 32 kHz), which with a 256-frame (8 ms) output grain cuts end-to-end
  * latency from ~280 ms down to ~65 ms while still absorbing 3-frame spikes. */
 #define VITA_RING_FRAMES 16384u
-#define VITA_RING_TARGET 1600u
+#define VITA_RING_TARGET_LOW 1600u
+#define VITA_RING_TARGET_SAFE 3200u
 #define VITA_RING_MAX_RENDER 256u
+extern int melee_vita_options_audio_latency(void);
 static s16 s_ring[VITA_RING_FRAMES * 2u];
 static volatile u32 s_ring_read;
 static volatile u32 s_ring_write;
@@ -513,7 +515,11 @@ void melee_vita_audio_poll(void)
         u32 rendered = 0;
         const u64 mix_start = sceKernelGetProcessTimeWide();
         static u32 last_underruns;
-        while (ring_fill() + VITA_AX_FRAME <= VITA_RING_TARGET &&
+        const u32 ring_target =
+            melee_vita_options_audio_latency() != 0
+                ? VITA_RING_TARGET_SAFE
+                : VITA_RING_TARGET_LOW;
+        while (ring_fill() + VITA_AX_FRAME <= ring_target &&
                rendered < VITA_RING_MAX_RENDER) {
             u32 write = __atomic_load_n(&s_ring_write, __ATOMIC_ACQUIRE);
             u32 i;

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* VitaGXM bridge compiled with -fshort-enums to match libVitaGXM.a & VitaSDK. */
 #include "vgxm_bridge.h"
+#include "texture_compact.h"
 #include "../vita_log.h"
 
 #include <vitagxm/vitagxm.h>
@@ -442,20 +443,44 @@ void melee_vgxm_end_target_scene(void)
     sceGxmEndScene(ctx, NULL, NULL);
 }
 
-MeleeVitaTexture* melee_vgxm_texture_create(uint32_t width, uint32_t height)
+MeleeVitaTexture* melee_vgxm_texture_create_ex(uint32_t width, uint32_t height,
+                                               uint32_t layout, int swizzled,
+                                               uint32_t mip_count)
 {
     MeleeVitaTexture* tex;
-    uint32_t stride_px;
+    SceGxmTextureFormat gxm_fmt;
+    uint32_t stride_bytes = 0u;
     size_t bytes;
     VgxmBuffer* buf;
     void* ptr;
+    int rc;
 
     if (!s_bridge_ready || width == 0u || height == 0u)
         return NULL;
 
-    /* Match VitaGXM / GXM linear texture 8-pixel implicit stride alignment. */
-    stride_px = align_up_u32(width, 8u);
-    bytes = (size_t) stride_px * height * 4u;
+    switch ((MeleeVitaTexLayout) layout) {
+    case MELEE_VITA_TEX_U8_RRRR: gxm_fmt = SCE_GXM_TEXTURE_FORMAT_U8_RRRR; break;
+    case MELEE_VITA_TEX_A8L8:    gxm_fmt = SCE_GXM_TEXTURE_FORMAT_A8L8; break;
+    case MELEE_VITA_TEX_RGB565:  gxm_fmt = SCE_GXM_TEXTURE_FORMAT_U5U6U5_RGB; break;
+    case MELEE_VITA_TEX_UBC1:    gxm_fmt = SCE_GXM_TEXTURE_FORMAT_UBC1_ABGR; break;
+    case MELEE_VITA_TEX_RGBA8:
+    default:
+        layout = (uint32_t) MELEE_VITA_TEX_RGBA8;
+        gxm_fmt = SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR;
+        break;
+    }
+
+    if (swizzled && !melee_vita_swizzle_supported(width, height))
+        swizzled = 0;
+    if (!swizzled || mip_count < 1u)
+        mip_count = 1u;
+
+    bytes = melee_vita_tex_total_bytes((MeleeVitaTexLayout) layout,
+                                       width, height, swizzled != 0,
+                                       mip_count, &stride_bytes);
+    if (bytes == 0u)
+        return NULL;
+
     buf = alloc_gpu_buf(bytes, 64u, true);
     if (buf == NULL)
         return NULL;
@@ -471,20 +496,35 @@ MeleeVitaTexture* melee_vgxm_texture_create(uint32_t width, uint32_t height)
     tex->data = ptr;
     tex->width = width;
     tex->height = height;
-    tex->stride = stride_px * 4u;
+    tex->stride = stride_bytes;
 
-    if (sceGxmTextureInitLinear(&tex->gxm_tex, ptr,
-                                SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR,
-                                width, height, 0u) < 0) {
+    if (swizzled) {
+        const uint32_t gxm_mips = (mip_count > 1u) ? mip_count : 0u;
+        rc = sceGxmTextureInitSwizzled(&tex->gxm_tex, ptr, gxm_fmt,
+                                       width, height, gxm_mips);
+    } else {
+        rc = sceGxmTextureInitLinear(&tex->gxm_tex, ptr, gxm_fmt,
+                                     width, height, 0u);
+    }
+    if (rc < 0) {
         free_gpu_buf(buf);
         free(tex);
         return NULL;
     }
     sceGxmTextureSetMinFilter(&tex->gxm_tex, SCE_GXM_TEXTURE_FILTER_LINEAR);
     sceGxmTextureSetMagFilter(&tex->gxm_tex, SCE_GXM_TEXTURE_FILTER_LINEAR);
+    if (swizzled && mip_count > 1u) {
+        sceGxmTextureSetMipFilter(&tex->gxm_tex, SCE_GXM_TEXTURE_MIP_FILTER_ENABLED);
+    }
     sceGxmTextureSetUAddrMode(&tex->gxm_tex, SCE_GXM_TEXTURE_ADDR_CLAMP);
     sceGxmTextureSetVAddrMode(&tex->gxm_tex, SCE_GXM_TEXTURE_ADDR_CLAMP);
     return tex;
+}
+
+MeleeVitaTexture* melee_vgxm_texture_create(uint32_t width, uint32_t height)
+{
+    return melee_vgxm_texture_create_ex(width, height,
+                                        (uint32_t) MELEE_VITA_TEX_RGBA8, 0, 1u);
 }
 
 MeleeVitaTexture* melee_vgxm_target_create(uint32_t width, uint32_t height,

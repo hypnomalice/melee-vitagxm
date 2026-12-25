@@ -29,6 +29,32 @@
 #include <sysdolphin/baselib/sislib.h>
 #ifdef TARGET_VITA
 #include "vita_build_label.h"
+
+/* Extend the Title screen's top (idx=8) and bottom (idx=5) curved translucent
+ * black vignette bars edge-to-edge in 16:9 widescreen while counter-scaling
+ * the copyright text children (idx=6, idx=7) under idx=5 so text stays crisp
+ * and unstretched. */
+static void gmTitle_VitaWidescreenVignette(HSD_JObj* root)
+{
+    extern float melee_vita_widescreen_view_scale(void);
+    const f32 s = melee_vita_widescreen_view_scale();
+    HSD_JObj* j;
+    if (root == NULL || s <= 1.001f) {
+        return;
+    }
+    if (lb_80011E24(root, &j, 5, -1), j != NULL) {
+        HSD_JObjSetScaleX(j, s);
+    }
+    if (lb_80011E24(root, &j, 6, -1), j != NULL) {
+        HSD_JObjSetScaleX(j, 1.0f / s);
+    }
+    if (lb_80011E24(root, &j, 7, -1), j != NULL) {
+        HSD_JObjSetScaleX(j, 1.0f / s);
+    }
+    if (lb_80011E24(root, &j, 8, -1), j != NULL) {
+        HSD_JObjSetScaleX(j, s);
+    }
+}
 #endif
 
 static StaticModelDesc model_desc_0;
@@ -58,6 +84,9 @@ HSD_GObj* gmTitle_801A12C4(void)
     HSD_JObjAnimAll(jobj);
 
     HSD_JObjSetTranslate(jobj, &jobj_translate);
+#ifdef TARGET_VITA
+    gmTitle_VitaWidescreenVignette(jobj);
+#endif
     {
         HSD_JObj* result;
         lb_80011E24(jobj, &result, 3, -1);
@@ -113,6 +142,9 @@ static void fn_801A1498(HSD_GObj* gobj)
         HSD_JObjReqAnimAll(jobj, gm_804D67EC - 5130);
         HSD_JObjAnimAll(jobj);
     }
+#ifdef TARGET_VITA
+    gmTitle_VitaWidescreenVignette(jobj);
+#endif
     if (bg_initialized == GX_FALSE) {
         if (mn_8022F298(jobj) >= 270.0F) {
             fn_801A1498_inline();
@@ -125,6 +157,9 @@ static void fn_801A1498(HSD_GObj* gobj)
 static void gmTitle_801A1630(HSD_GObj* gobj)
 {
     mn_8022ED6C(GET_JOBJ(gobj), &loop_settings_0);
+#ifdef TARGET_VITA
+    gmTitle_VitaWidescreenVignette(GET_JOBJ(gobj));
+#endif
 }
 
 /// @todo similar to ::gm_801AA688
@@ -156,6 +191,9 @@ HSD_GObj* gmTitle_801A165C(void)
         HSD_GObj_SetupProc(gobj, gmTitle_801A1630, 0);
     }
     HSD_JObjAnimAll(jobj);
+#ifdef TARGET_VITA
+    gmTitle_VitaWidescreenVignette(jobj);
+#endif
     if (!isEmblemUnlocked()) {
         HSD_JObj* result;
         lb_80011E24(jobj, &result, 7, -1);

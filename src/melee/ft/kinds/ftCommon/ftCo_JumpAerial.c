@@ -43,10 +43,23 @@ void ft_800CB6EC(Fighter* fp, s32 arg1)
     }
 }
 
+#ifdef TARGET_VITA
+#include <melee/pl/player.h>
+extern bool melee_vita_options_tap_jump(void);
+#endif
+
 bool ft_did_jump(Fighter* fp, bool arg1)
 {
+#ifdef TARGET_VITA
+    const bool allow_tap = melee_vita_options_tap_jump() ||
+        Player_GetPlayerSlotType(fp->player_id) != Gm_PKind_Human;
+#endif
     if (fp->x1968_jumpsUsed < fp->co_attrs.max_jumps &&
-        ((fp->input.lstick[0].y >= p_ftCommonData->tap_jump_threshold &&
+        ((
+#ifdef TARGET_VITA
+          allow_tap &&
+#endif
+          fp->input.lstick[0].y >= p_ftCommonData->tap_jump_threshold &&
           fp->active_timer.lstick.y < p_ftCommonData->tap_jump_window) ||
          fp->input.pressed_buttons & HSD_PAD_XY) &&
         !(arg1 && (fp->x68A < p_ftCommonData->x1C)))

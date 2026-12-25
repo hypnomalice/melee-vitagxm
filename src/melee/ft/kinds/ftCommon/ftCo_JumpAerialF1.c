@@ -9,6 +9,9 @@
 #include <melee/ft/ft_0D27.h>
 #include <melee/ft/ftcommon.h>
 #include <melee/ft/inlines.h>
+#ifdef TARGET_VITA
+#include <melee/pl/player.h>
+#endif
 
 static inline struct Fighter_x2D0_t* ftCo_800D74A4_inline(Fighter* fp)
 {
@@ -61,11 +64,25 @@ bool ftCo_800D730C(Fighter_GObj* gobj, bool arg1)
             r29 = 0;
         }
         r4 = 1;
+#ifdef TARGET_VITA
+        {
+            extern bool melee_vita_options_tap_jump(void);
+            const bool allow_tap = melee_vita_options_tap_jump() ||
+                Player_GetPlayerSlotType(fp->player_id) != Gm_PKind_Human;
+            if (!(allow_tap &&
+                  fp->input.lstick[0].y >= p_ftCommonData->tap_jump_threshold) &&
+                !(fp->input.held_buttons[0] & 0xC00))
+            {
+                r4 = 0;
+            }
+        }
+#else
         if (!(fp->input.lstick[0].y >= p_ftCommonData->tap_jump_threshold) &&
             !(fp->input.held_buttons[0] & 0xC00))
         {
             r4 = 0;
         }
+#endif
         if (canJump && r29 && r4) {
             result = 1;
         } else {

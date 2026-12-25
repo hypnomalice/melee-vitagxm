@@ -23,29 +23,35 @@
 #define MELEE_VITA_MAIN_STICK_DEADZONE 10.0f
 #define MELEE_VITA_C_STICK_DEADZONE 14.0f
 
-static inline void melee_vita_calibrate_stick(uint8_t raw_x,
-                                              uint8_t raw_y,
-                                              int8_t* out_x,
-                                              int8_t* out_y,
-                                              bool is_cstick)
+static inline void melee_vita_calibrate_stick_ex(uint8_t raw_x,
+                                                 uint8_t raw_y,
+                                                 int8_t* out_x,
+                                                 int8_t* out_y,
+                                                 bool is_cstick,
+                                                 float deadzone,
+                                                 float sensitivity_pct)
 {
     const float dx = (float) ((int) raw_x - 128);
     const float dy = (float) (128 - (int) raw_y);
-    const float dz = is_cstick ? MELEE_VITA_C_STICK_DEADZONE
-                               : MELEE_VITA_MAIN_STICK_DEADZONE;
+    const float dz = deadzone < 0.0f ? 0.0f : (deadzone > 40.0f ? 40.0f : deadzone);
+    const float sens = sensitivity_pct < 50.0f ? 50.0f
+                     : (sensitivity_pct > 150.0f ? 150.0f : sensitivity_pct);
+    float outer = MELEE_VITA_STICK_OUTER_RADIUS * (100.0f / sens);
     const float r = sqrtf(dx * dx + dy * dy);
     float t;
     float scale;
     int gx;
     int gy;
 
+    if (outer < dz + 16.0f)
+        outer = dz + 16.0f;
     if (r <= dz) {
         *out_x = 0;
         *out_y = 0;
         return;
     }
 
-    t = (r - dz) / (MELEE_VITA_STICK_OUTER_RADIUS - dz);
+    t = (r - dz) / (outer - dz);
     if (t > 1.0f)
         t = 1.0f;
 
@@ -65,6 +71,19 @@ static inline void melee_vita_calibrate_stick(uint8_t raw_x,
 
     *out_x = (int8_t) gx;
     *out_y = (int8_t) gy;
+    (void) is_cstick;
+}
+
+static inline void melee_vita_calibrate_stick(uint8_t raw_x,
+                                              uint8_t raw_y,
+                                              int8_t* out_x,
+                                              int8_t* out_y,
+                                              bool is_cstick)
+{
+    melee_vita_calibrate_stick_ex(
+        raw_x, raw_y, out_x, out_y, is_cstick,
+        is_cstick ? MELEE_VITA_C_STICK_DEADZONE : MELEE_VITA_MAIN_STICK_DEADZONE,
+        100.0f);
 }
 
 static inline void melee_vita_clamp_circle_axis(int8_t* x, int8_t* y, float radius)

@@ -2,13 +2,15 @@
 /* GXM-backed frame sink used by the original game's GX compatibility layer. */
 #include "gxm_game.h"
 #include "copy_texture_lifetime.h"
-#include "texture_swizzle.h"
+#include "texture_compact.h"
 #include "heap.h"
 #include "../texture_decoder.h"
 #include "gx_render.h"
 #include "gx_submit.h"
 #include "profiler_live.h"
 #include "vgxm_bridge.h"
+#include "vita_options.h"
+#include "vita_ui_draw.h"
 #include "../vita_log.h"
 
 #include <dolphin/gx/GXEnum.h>
@@ -123,6 +125,8 @@ typedef struct VitaTextureCacheEntry {
     u32 last_used_frame;
     u32 hash_frame;
     u8 swizzled;
+    u8 tex_layout;
+    u8 mip_count;
     u32 light_hash;
     struct VitaTextureCacheEntry* next;
     struct VitaTextureCacheEntry* hash_next;
@@ -338,10 +342,9 @@ static int refresh_texture(VitaTextureCacheEntry* entry,
 static int refresh_texture_impl(VitaTextureCacheEntry* entry,
                                 const MeleeVitaTextureSource* source)
 {
-    u32* pixels;
     u8* destination;
     u32 stride;
-    u32 y;
+    const MeleeVitaTexLayout layout = (MeleeVitaTexLayout) entry->tex_layout;
     destination = melee_vgxm_texture_data(entry->texture);
     stride = melee_vgxm_texture_stride(entry->texture);
     if (source->chroma_u != NULL) {
@@ -349,56 +352,97 @@ static int refresh_texture_impl(VitaTextureCacheEntry* entry,
         entry->content_generation = s_texture_content_generation;
         return 0;
     }
-    pixels = malloc((size_t) source->width * source->height * sizeof(*pixels));
-    if (pixels == NULL || melee_vita_decode_texture_raw(
-            source->data, source->width, source->height, source->format,
-            source->palette, source->palette_format, source->palette_entries,
-            pixels, (u32) source->width * source->height) != 0) {
-        free(pixels);
-        return -1;
-    }
-    if (entry->swizzled) {
-        melee_vita_swizzle_rgba8((u32*) destination, pixels,
-                                 source->width, source->height);
-    } else {
-        for (y = 0; y < source->height; ++y)
-            memcpy(destination + (size_t) y * stride,
-                   pixels + (size_t) y * source->width,
-                   (size_t) source->width * sizeof(*pixels));
-    }
-#ifdef MELEE_VITA_RENDER_TRACE
-    {
-        u32 min_r = 255u, min_g = 255u, min_b = 255u, min_a = 255u;
-        u32 max_r = 0u, max_g = 0u, max_b = 0u, max_a = 0u;
-        u32 alpha_zero = 0u, alpha_full = 0u;
-        const u32 count = (u32) source->width * source->height;
-        for (u32 i = 0; i < count; ++i) {
-            const u32 pixel = pixels[i];
-            const u32 r = pixel & 0xffu;
-            const u32 g = pixel >> 8 & 0xffu;
-            const u32 b = pixel >> 16 & 0xffu;
-            const u32 a = pixel >> 24;
-            if (r < min_r) min_r = r;
-            if (g < min_g) min_g = g;
-            if (b < min_b) min_b = b;
-            if (a < min_a) min_a = a;
-            if (r > max_r) max_r = r;
-            if (g > max_g) max_g = g;
-            if (b > max_b) max_b = b;
-            if (a > max_a) max_a = a;
-            if (a == 0u) ++alpha_zero;
-            if (a == 255u) ++alpha_full;
+    if (layout == MELEE_VITA_TEX_UBC1) {
+        if (melee_vita_cmpr_to_ubc1_swizzled(
+                destination, source->data,
+                source->width, source->height) != 0) {
+            return -1;
         }
-        melee_vita_log_info(
-            "[TEXSTAT] data=%p fmt=%u size=%ux%u pal=%p palfmt=%u "
-            "entries=%u rgba=%u-%u,%u-%u,%u-%u,%u-%u a0=%u a255=%u",
-            source->data, source->format, source->width, source->height,
-            source->palette, source->palette_format, source->palette_entries,
-            min_r, max_r, min_g, max_g, min_b, max_b, min_a, max_a,
-            alpha_zero, alpha_full);
+        entry->content_generation = s_texture_content_generation;
+        return 0;
     }
+    if (layout == MELEE_VITA_TEX_U8_RRRR) {
+        u8* pixels = malloc((size_t) source->width * source->height);
+        if (pixels == NULL ||
+            melee_vita_decode_to_u8(source->data, source->width, source->height,
+                                    source->format, pixels) != 0 ||
+            melee_vita_upload_compact_mips(destination, stride, pixels,
+                                           source->width, source->height,
+                                           layout, entry->swizzled != 0u,
+                                           entry->mip_count) != 0) {
+            free(pixels);
+            return -1;
+        }
+        free(pixels);
+        entry->content_generation = s_texture_content_generation;
+        return 0;
+    }
+    if (layout == MELEE_VITA_TEX_A8L8 || layout == MELEE_VITA_TEX_RGB565) {
+        u16* pixels = malloc((size_t) source->width * source->height * sizeof(*pixels));
+        if (pixels == NULL ||
+            melee_vita_decode_to_u16(source->data, source->width, source->height,
+                                     source->format, source->palette,
+                                     source->palette_format,
+                                     source->palette_entries, pixels) != 0 ||
+            melee_vita_upload_compact_mips(destination, stride, pixels,
+                                           source->width, source->height,
+                                           layout, entry->swizzled != 0u,
+                                           entry->mip_count) != 0) {
+            free(pixels);
+            return -1;
+        }
+        free(pixels);
+        entry->content_generation = s_texture_content_generation;
+        return 0;
+    }
+    {
+        u32* pixels = malloc((size_t) source->width * source->height * sizeof(*pixels));
+        if (pixels == NULL || melee_vita_decode_texture_raw(
+                source->data, source->width, source->height, source->format,
+                source->palette, source->palette_format, source->palette_entries,
+                pixels, (u32) source->width * source->height) != 0 ||
+            melee_vita_upload_compact_mips(destination, stride, pixels,
+                                           source->width, source->height,
+                                           MELEE_VITA_TEX_RGBA8,
+                                           entry->swizzled != 0u,
+                                           entry->mip_count) != 0) {
+            free(pixels);
+            return -1;
+        }
+#ifdef MELEE_VITA_RENDER_TRACE
+        {
+            u32 min_r = 255u, min_g = 255u, min_b = 255u, min_a = 255u;
+            u32 max_r = 0u, max_g = 0u, max_b = 0u, max_a = 0u;
+            u32 alpha_zero = 0u, alpha_full = 0u;
+            const u32 count = (u32) source->width * source->height;
+            for (u32 i = 0; i < count; ++i) {
+                const u32 pixel = pixels[i];
+                const u32 r = pixel & 0xffu;
+                const u32 g = pixel >> 8 & 0xffu;
+                const u32 b = pixel >> 16 & 0xffu;
+                const u32 a = pixel >> 24;
+                if (r < min_r) min_r = r;
+                if (g < min_g) min_g = g;
+                if (b < min_b) min_b = b;
+                if (a < min_a) min_a = a;
+                if (r > max_r) max_r = r;
+                if (g > max_g) max_g = g;
+                if (b > max_b) max_b = b;
+                if (a > max_a) max_a = a;
+                if (a == 0u) ++alpha_zero;
+                if (a == 255u) ++alpha_full;
+            }
+            melee_vita_log_info(
+                "[TEXSTAT] data=%p fmt=%u size=%ux%u pal=%p palfmt=%u "
+                "entries=%u rgba=%u-%u,%u-%u,%u-%u,%u-%u a0=%u a255=%u",
+                source->data, source->format, source->width, source->height,
+                source->palette, source->palette_format, source->palette_entries,
+                min_r, max_r, min_g, max_g, min_b, max_b, min_a, max_a,
+                alpha_zero, alpha_full);
+        }
 #endif
-    free(pixels);
+        free(pixels);
+    }
     entry->content_generation = s_texture_content_generation;
     return 0;
 }
@@ -507,22 +551,35 @@ static MeleeVitaTexture* get_texture(const MeleeVitaTextureSource* source)
     entry->light_hash = texture_sample_hash_n(source, 8u);
     entry->hash_frame = s_frame_counter;
     entry->last_used_frame = s_frame_counter;
-    entry->texture = melee_vgxm_texture_create(source->width, source->height);
+    {
 #ifndef MELEE_VITA_LINEAR_TEXTURES
-    /* Game textures are almost all power-of-two; store those swizzled so
-     * the GPU samples them cache-friendly (see texture_swizzle.h). */
-    if (entry->texture != NULL && source->chroma_u == NULL &&
-        melee_vita_swizzle_supported(source->width, source->height) &&
-        melee_vgxm_texture_stride(entry->texture) ==
-            source->width * sizeof(u32) &&
-        sceGxmTextureInitSwizzled(
-            &entry->texture->gxm_tex,
-            melee_vgxm_texture_data(entry->texture),
-            SCE_GXM_TEXTURE_FORMAT_A8B8G8R8,
-            source->width, source->height, 0) >= 0) {
-        entry->swizzled = 1u;
-    }
+        const bool allow_swizzle = true;
+#else
+        const bool allow_swizzle = false;
 #endif
+        const bool is_yuv = (source->chroma_u != NULL);
+        const bool want_swizzle = allow_swizzle && !is_yuv &&
+            melee_vita_swizzle_supported(source->width, source->height);
+        MeleeVitaTexLayout layout = melee_vita_tex_choose_layout(
+            source->format, source->palette_format, source->palette != NULL,
+            source->width, source->height, is_yuv, allow_swizzle);
+        u32 mip_count = melee_vita_tex_mip_count(
+            layout, source->width, source->height,
+            want_swizzle, source->min_filter != 0u);
+        entry->texture = melee_vgxm_texture_create_ex(
+            source->width, source->height, (u32) layout,
+            want_swizzle ? 1 : 0, mip_count);
+        if (entry->texture == NULL && layout != MELEE_VITA_TEX_RGBA8) {
+            layout = MELEE_VITA_TEX_RGBA8;
+            mip_count = 1u;
+            entry->texture = melee_vgxm_texture_create_ex(
+                source->width, source->height, (u32) layout,
+                want_swizzle ? 1 : 0, mip_count);
+        }
+        entry->tex_layout = (u8) layout;
+        entry->swizzled = want_swizzle ? 1u : 0u;
+        entry->mip_count = (u8) mip_count;
+    }
     ++s_texture_uploads;
     if (entry->texture == NULL || refresh_texture(entry, source) != 0) {
         static u32 logged;
@@ -708,15 +765,21 @@ static void rt_begin_scene(u32 clear_color, int clear)
 
 static void rt_begin_scene_impl(u32 clear_color, int clear)
 {
+    extern u8 melee_vita_current_scene_kind(void);
     SceGxmContext* context;
     const u32 raw_native_reasons =
         s_exec_frame != NULL ? s_exec_frame->native_reasons : 0u;
     const u32 native_reasons =
         effective_native_reasons(raw_native_reasons);
-    int option = s_menu_resolution_option;
+    const u8 scene_kind = melee_vita_current_scene_kind();
+    /* Per-scene smart resolution: only heavy translucent Title (0) & Main
+     * Menu (1) use s_menu_resolution_option; Gameplay, CSS, SSS, Results use
+     * s_gameplay_resolution_option (default native 960x544 @ 60 FPS). */
+    const bool heavy_menu = (scene_kind == 0u || scene_kind == 1u) &&
+        !melee_vita_resolution_is_gameplay_frame(raw_native_reasons);
+    int option = heavy_menu ? s_menu_resolution_option
+                            : s_gameplay_resolution_option;
     s_active_internal_target = NULL;
-    if (melee_vita_resolution_is_gameplay_frame(raw_native_reasons))
-        option = s_gameplay_resolution_option;
     if (native_reasons == 0u &&
         option > MELEE_VITA_RESOLUTION_NATIVE &&
         option < MELEE_VITA_RESOLUTION_OPTION_COUNT) {
@@ -1108,6 +1171,7 @@ void melee_vita_gxm_shutdown(void)
     sceKernelWaitThreadEnd(s_rq_thread, NULL, NULL);
     melee_vgxm_wait_idle();
     free_textures();
+    melee_vita_ui_shutdown();
     for (int option = MELEE_VITA_RESOLUTION_NATIVE;
          option < MELEE_VITA_RESOLUTION_OPTION_COUNT; ++option) {
         MeleeVitaResolutionTarget* target =
@@ -1824,6 +1888,10 @@ void melee_vita_gxm_queue_overlay_full_width(MeleeVitaTexture* texture,
 
 typedef struct RqPresent {
     f32 bar;
+    f32 fps;
+    f32 frame_ms;
+    u8 fps_mode;
+    MeleeVitaOptionsUiSnapshot ui;
 } RqPresent;
 
 static void exec_present_impl(const void* payload);
@@ -1877,12 +1945,22 @@ static void exec_present_impl(const void* payload)
                 MELEE_VITA_DISPLAY_WIDTH, MELEE_VITA_DISPLAY_HEIGHT,
                 black, MELEE_VGXM_BLEND_OPAQUE);
         }
+        if (p->ui.active) {
+            melee_vita_ui_render_options(&p->ui);
+        }
+        if (p->fps_mode != 0u) {
+            melee_vita_ui_render_fps(p->fps, p->frame_ms, p->fps_mode);
+        }
         melee_vgxm_end_display_scene();
     } else {
-        if (p->bar > 0.0f) {
+        if (p->bar > 0.0f || p->ui.active || p->fps_mode != 0u) {
             ++g_melee_vita_gxm_state_epoch;
             sceGxmSetCullMode(melee_vgxm_get_context(), SCE_GXM_CULL_NONE);
+            rt_set_viewport(
+                MELEE_VITA_DISPLAY_WIDTH, MELEE_VITA_DISPLAY_HEIGHT, false);
             rt_default_depth();
+        }
+        if (p->bar > 0.0f) {
             melee_vgxm_draw_rect(
                 0.0f, 0.0f, p->bar + 1.0f, 544.0f,
                 MELEE_VITA_DISPLAY_WIDTH, MELEE_VITA_DISPLAY_HEIGHT,
@@ -1891,6 +1969,12 @@ static void exec_present_impl(const void* payload)
                 960.0f - p->bar - 1.0f, 0.0f, p->bar + 1.0f, 544.0f,
                 MELEE_VITA_DISPLAY_WIDTH, MELEE_VITA_DISPLAY_HEIGHT,
                 black, MELEE_VGXM_BLEND_OPAQUE);
+        }
+        if (p->ui.active) {
+            melee_vita_ui_render_options(&p->ui);
+        }
+        if (p->fps_mode != 0u) {
+            melee_vita_ui_render_fps(p->fps, p->frame_ms, p->fps_mode);
         }
         {
             const u64 end_start = sceKernelGetProcessTimeWide();
@@ -1941,10 +2025,27 @@ void melee_vita_gxm_present(u32 clear_color)
     recorded = &s_frames[s_record];
     p = melee_vita_rq_push_direct(exec_present, sizeof(RqPresent));
     if (p != NULL) {
+        static u64 s_fps_last_us;
+        static f32 s_fps_smooth = 60.0f;
+        static f32 s_ms_smooth = 16.67f;
+        const u64 now_us = sceKernelGetProcessTimeWide();
+        if (s_fps_last_us != 0u && now_us > s_fps_last_us) {
+            const f32 dt_ms = (f32) (now_us - s_fps_last_us) * 0.001f;
+            if (dt_ms > 0.5f && dt_ms < 500.0f) {
+                s_ms_smooth = s_ms_smooth * 0.90f + dt_ms * 0.10f;
+                s_fps_smooth = s_ms_smooth > 0.01f ? (1000.0f / s_ms_smooth) : 60.0f;
+            }
+        }
+        s_fps_last_us = now_us;
+
         memset(p, 0, sizeof(*p));
         p->bar = melee_vita_widescreen_active()
             ? 0.0f
             : (960.0f - 544.0f * (73.0f / 60.0f)) * 0.5f;
+        p->fps = s_fps_smooth;
+        p->frame_ms = s_ms_smooth;
+        p->fps_mode = (u8) melee_vita_options_fps_overlay();
+        melee_vita_ui_copy_options_snapshot(&p->ui);
     }
     native_reasons = effective_native_reasons(recorded->native_reasons);
     if (native_reasons & MELEE_VITA_NATIVE_REASON_COPY)

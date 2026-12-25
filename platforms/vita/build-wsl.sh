@@ -170,6 +170,8 @@ PLATFORM_SRCS=(
     platforms/vita/game/profiler_live.c
     platforms/vita/game/thp.c
     platforms/vita/game/vi.c
+    platforms/vita/game/vita_options.c
+    platforms/vita/game/vita_ui_draw.c
     platforms/vita/game/widescreen.c
 )
 
@@ -177,9 +179,9 @@ COMMON_C=(
     -std=gnu11
     -DTARGET_PC=1 -DTARGET_VITA=1 -DMELEE_PC=1
     -DMELEE_VITA_DEFAULT_MENU_RESOLUTION_OPTION=2
-    -DMELEE_VITA_DEFAULT_GAMEPLAY_RESOLUTION_OPTION=1
+    -DMELEE_VITA_DEFAULT_GAMEPLAY_RESOLUTION_OPTION=0
     -DMELEE_VITA_INTERNAL_WIDTH=576 -DMELEE_VITA_INTERNAL_HEIGHT=328
-    -DMELEE_VITA_GAMEPLAY_INTERNAL_WIDTH=720 -DMELEE_VITA_GAMEPLAY_INTERNAL_HEIGHT=408
+    -DMELEE_VITA_GAMEPLAY_INTERNAL_WIDTH=960 -DMELEE_VITA_GAMEPLAY_INTERNAL_HEIGHT=544
     -DMELEE_VITA_SCALED_SHADOW_FRAMES=1
     -DMELEE_VITA_SCALED_GX_COPY_FRAMES=1
     -DMELEE_VITA_RUNTIME_RESOLUTION_MENU=1
@@ -254,7 +256,7 @@ compile_one_platform() {
             -O3 -ffunction-sections -fdata-sections \
             -march=armv7-a -mtune=cortex-a9 -mfpu=neon -mfloat-abi=hard \
             -fsigned-char -fno-math-errno -funsafe-math-optimizations -fno-signed-zeros \
-            -ffp-contract=fast -DNDEBUG -DMELEE_VITA_RELEASE=1 \
+            -ffp-contract=fast -DNDEBUG -DMELEE_VITA_RELEASE=1 ${EXTRA_CFLAGS:-} \
             "${extra[@]}" "$src" -o "$obj"
     fi
 }

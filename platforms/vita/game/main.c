@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "vita_platform.h"
+#include "vita_options.h"
 #include "profiler_live.h"
 #include "../vita_log.h"
 #ifdef MELEE_VITA_UPDATER
@@ -36,6 +37,7 @@ int main(void)
     scePowerSetGpuClockFrequency(222);
     scePowerSetGpuXbarClockFrequency(166);
 
+    melee_vita_options_init();
     result = melee_vita_platform_init();
     if (result < 0) {
         melee_vita_log_info("Platform initialization failed: 0x%08X",

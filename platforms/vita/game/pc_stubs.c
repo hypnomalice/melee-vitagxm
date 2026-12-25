@@ -5,9 +5,10 @@
  * compiled in; each one reports "feature off" so the vanilla path runs. */
 #include <stdbool.h>
 #include <stddef.h>
+#include "vita_options.h"
 
 bool pc_is_free_camera_enabled(void) { return false; }
-bool pc_is_unlock_all_enabled(void) { return false; }
+bool pc_is_unlock_all_enabled(void) { return melee_vita_options_unlock_all(); }
 bool pc_is_frozen_stadium_enabled(void) { return false; }
 int pc_get_hud_mode(void) { return 0; }
 

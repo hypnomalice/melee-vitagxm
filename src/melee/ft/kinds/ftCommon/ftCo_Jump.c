@@ -26,11 +26,24 @@
 #include <melee/ft/inlines.h>
 #include <melee/ft/kinds/ftPeach/ftpeachfloat.h>
 #include <melee/ft/types.h>
+#ifdef TARGET_VITA
+#include <melee/pl/player.h>
+extern bool melee_vita_options_tap_jump(void);
+static inline bool ftCo_VitaTapJumpEnabled(const Fighter* fp)
+{
+    return melee_vita_options_tap_jump() ||
+           Player_GetPlayerSlotType(fp->player_id) != Gm_PKind_Human;
+}
+#endif
 
 ftCo_JumpInput ftCo_Jump_GetInput(Fighter_GObj* gobj)
 {
     Fighter* fp = GET_FIGHTER(gobj);
-    if ((fp->input.lstick[0].y >= p_ftCommonData->tap_jump_threshold) &&
+    if (
+#ifdef TARGET_VITA
+        ftCo_VitaTapJumpEnabled(fp) &&
+#endif
+        (fp->input.lstick[0].y >= p_ftCommonData->tap_jump_threshold) &&
         (fp->active_timer.lstick.y < p_ftCommonData->tap_jump_window))
     {
         return JumpInput_LStick;
@@ -67,7 +80,11 @@ bool fn_800CAF78(Fighter_GObj* gobj)
         return ftCo_800C5A50(gobj);
     }
 
-    if ((fp->input.lstick[0].y >=
+    if (
+#ifdef TARGET_VITA
+        ftCo_VitaTapJumpEnabled(fp) &&
+#endif
+        (fp->input.lstick[0].y >=
          p_ftCommonData->relaxed_tap_jump_threshold) &&
         (fp->active_timer.lstick.y < p_ftCommonData->tap_jump_window))
     {
