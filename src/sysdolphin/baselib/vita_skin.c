@@ -9,6 +9,7 @@
 
 #include <psp2/kernel/threadmgr.h>
 
+#include "cobj.h"
 #include "displayfunc.h"
 #include "dobj.h"
 #include "gobj.h"
@@ -25,6 +26,16 @@
 #define SKIN_MAX_MTX 10
 #define SKIN_HASH_SIZE 4096 /* power of two, > 2 * SKIN_MAX_JOBS */
 #define SKIN_SPIN_LIMIT_US 30
+#define SKIN_MAX_CAMERAS 8
+
+typedef struct SkinCamera {
+    u64 gxlink_prios;
+    Mtx view;
+} SkinCamera;
+
+static SkinCamera s_cameras[SKIN_MAX_CAMERAS];
+static int s_camera_count;
+static const Mtx* s_walk_view;
 
 #define SKIN_ZONE_PREPASS 52u
 #define SKIN_ZONE_HITS 53u
@@ -299,7 +310,10 @@ static void skin_add_jobj(HSD_JObj* jobj)
             job->count = 0;
             job->state = SKIN_PENDING;
             job->has_world_nrm = 0;
-            {
+            if (s_walk_view != NULL) {
+                job->has_view = 1;
+                MTXCopy((MtxPtr) *s_walk_view, job->view);
+            } else {
                 const SkinView* v = s_static_camera ? skin_view_find(pobj, jobj, 0) : NULL;
                 job->has_view = v != NULL && s_epoch - v->epoch <= 2u;
                 if (job->has_view) {
@@ -326,10 +340,57 @@ static void skin_walk(HSD_JObj* jobj)
     }
 }
 
+static void skin_collect_cameras(void)
+{
+    HSD_GObj* cur;
+    s_camera_count = 0;
+    if (HSD_GObjGXLinkHead == NULL) {
+        return;
+    }
+    cur = HSD_GObjGXLinkHead[HSD_GObjLibInitData.gx_link_max + 1];
+    while (cur != NULL && s_camera_count < SKIN_MAX_CAMERAS) {
+        if (cur->render_cb != NULL &&
+            cur->obj_kind == HSD_GObj_CameraKind &&
+            cur->hsd_obj != NULL)
+        {
+            HSD_CObj* cobj = (HSD_CObj*) cur->hsd_obj;
+            if (cobj->projection_type == PROJ_PERSPECTIVE &&
+                (cobj->viewport.xmax - cobj->viewport.xmin) >= 240.0f)
+            {
+                MtxPtr vm = HSD_CObjGetViewingMtxPtr(cobj);
+                if (vm != NULL) {
+                    s_cameras[s_camera_count].gxlink_prios = cur->gxlink_prios;
+                    MTXCopy(vm, s_cameras[s_camera_count].view);
+                    s_camera_count++;
+                }
+            }
+        }
+        cur = cur->next_gx;
+    }
+}
+
+static const Mtx* skin_camera_for_gobj(const HSD_GObj* gobj)
+{
+    int i;
+    if (gobj == NULL || gobj->gx_link >= 64u) {
+        return NULL;
+    }
+    {
+        const u64 bit = 1ULL << gobj->gx_link;
+        for (i = 0; i < s_camera_count; i++) {
+            if ((s_cameras[i].gxlink_prios & bit) != 0ULL) {
+                return (const Mtx*) &s_cameras[i].view;
+            }
+        }
+    }
+    return NULL;
+}
+
 void melee_vita_skin_begin_frame(void)
 {
     const u64 t0 = HSD_VPROF_BEGIN();
     HSD_GObj* gobj;
+    u32 link;
 
     skin_wait_idle();
     s_frame_valid = 0;
@@ -341,13 +402,36 @@ void melee_vita_skin_begin_frame(void)
     if (!skin_ensure_thread()) {
         return;
     }
+    skin_collect_cameras();
+    /* Queue fighters first so core 1 finishes them before core 0 reaches
+     * fighter draws, then cover remaining renderable JObj GObjs (stages,
+     * items, accessories) so they don't fall back to synchronous core 0
+     * skinning. */
     for (gobj = HSD_GObjPLinkHead[SKIN_PLINK_FIGHTER]; gobj != NULL;
          gobj = gobj->next)
     {
         if (gobj->hsd_obj != NULL) {
+            s_walk_view = skin_camera_for_gobj(gobj);
             skin_walk(gobj->hsd_obj);
         }
     }
+    if (HSD_GObjGXLinkHead != NULL) {
+        for (link = 0; link <= HSD_GObjLibInitData.gx_link_max; link++) {
+            for (gobj = HSD_GObjGXLinkHead[link]; gobj != NULL;
+                 gobj = gobj->next_gx)
+            {
+                if (gobj->render_cb != NULL &&
+                    gobj->obj_kind == HSD_GObj_JObjKind &&
+                    gobj->hsd_obj != NULL &&
+                    gobj->p_link != SKIN_PLINK_FIGHTER)
+                {
+                    s_walk_view = skin_camera_for_gobj(gobj);
+                    skin_walk(gobj->hsd_obj);
+                }
+            }
+        }
+    }
+    s_walk_view = NULL;
     if (s_job_count > 0) {
         s_frame_valid = 1;
         __atomic_store_n(&s_abort, 0, __ATOMIC_RELEASE);
@@ -493,7 +577,11 @@ int melee_vita_skin_lookup(HSD_PObj* pobj, HSD_JObj* owner, MtxPtr vmtx,
     return 1;
 
 invalid:
-    skin_invalidate_frame();
+    /* If the worker already finished all jobs, only fall back for this single
+     * PObj instead of discarding every other pre-skinned mesh in the frame. */
+    if (__atomic_load_n(&s_busy, __ATOMIC_ACQUIRE) != 0) {
+        skin_invalidate_frame();
+    }
     s_stat_fallback++;
     return 0;
 }

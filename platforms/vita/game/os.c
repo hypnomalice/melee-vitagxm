@@ -479,11 +479,17 @@ void OSFatal(GXColor foreground, GXColor background, const char* message)
     OSPanic(__FILE__, __LINE__, "%s", message);
 }
 
+extern void melee_vita_gx_on_dc_flush(void) __attribute__((weak));
+
 void DCInvalidateRange(void* address, u32 size) { (void) address; (void) size; }
-void DCFlushRange(void* address, u32 size) { (void) address; (void) size; }
-void DCStoreRange(void* address, u32 size) { (void) address; (void) size; }
-void DCFlushRangeNoSync(void* address, u32 size) { (void) address; (void) size; }
-void DCStoreRangeNoSync(void* address, u32 size) { (void) address; (void) size; }
+void DCFlushRange(void* address, u32 size)
+{ (void) address; (void) size; if (melee_vita_gx_on_dc_flush != NULL) melee_vita_gx_on_dc_flush(); }
+void DCStoreRange(void* address, u32 size)
+{ (void) address; (void) size; if (melee_vita_gx_on_dc_flush != NULL) melee_vita_gx_on_dc_flush(); }
+void DCFlushRangeNoSync(void* address, u32 size)
+{ (void) address; (void) size; if (melee_vita_gx_on_dc_flush != NULL) melee_vita_gx_on_dc_flush(); }
+void DCStoreRangeNoSync(void* address, u32 size)
+{ (void) address; (void) size; if (melee_vita_gx_on_dc_flush != NULL) melee_vita_gx_on_dc_flush(); }
 void DCTouchRange(void* address, u32 size) { (void) address; (void) size; }
 void ICInvalidateRange(void* address, u32 size) { (void) address; (void) size; }
 

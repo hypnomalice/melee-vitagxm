@@ -151,9 +151,19 @@ enum { GXR_CULL_NONE = 0, GXR_CULL_FRONT, GXR_CULL_BACK, GXR_CULL_ALL };
 void* gxr_arena_alloc(u32 size);
 void gxr_arena_free(void* block);
 
+typedef void (*GxrPackUniformsFn)(f32* out, void* ctx, u32 mtx_comps,
+                                  u32 tex_comps, u32 tg_comps,
+                                  u32 light_comps);
+
 bool gxr_draw_gpu(const GxrDraw* draw, const GxrVtxKey* vkey,
                   const GxrVtxUniforms* uniforms, const GxrGpuVertex* vertices,
                   const u16* indices, u32 count, u8 cull);
+bool gxr_draw_gpu_direct(const GxrDraw* draw, const GxrVtxKey* vkey,
+                         u32 mtx_slots, u32 frag_gen, u32 vtx_uid,
+                         GxrPackUniformsFn pack_fn, void* pack_ctx,
+                         const GxrPointParams* point,
+                         const GxrGpuVertex* vertices, const u16* indices,
+                         u32 count, u8 cull);
 bool gxr_draw_bump_gpu(
     const GxrDraw* draw, const GxrBumpVtxKey* vkey,
     const GxrVtxUniforms* uniforms, const GxrGpuBumpVertex* vertices,

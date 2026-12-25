@@ -11,9 +11,10 @@
 
 #ifndef MELEE_VITA_NO_SUBMIT_THREAD
 
-/* Small enough to stay in L2: records are written by one core and read
- * by another, and a large ring made every record a cache miss. */
-#define GXS_RING_SIZE (1024u * 1024u) /* power of two */
+/* Small enough to stay hot in Cortex-A9's shared 2 MB L2 cache: core 0
+ * writes draw jobs while core 2 drains them every 8 KB, so 128 KB holds
+ * ~100 queued draws without evicting game/HSD data from L2. */
+#define GXS_RING_SIZE (128u * 1024u) /* power of two */
 #define GXS_ALIGN 8u
 #define GXS_CPU_MASK_USER_2 0x40000
 
@@ -116,7 +117,7 @@ static void wait_for_space(u32 bytes)
     }
 }
 
-#define GXS_PUBLISH_BATCH_BYTES 16384u
+#define GXS_PUBLISH_BATCH_BYTES 8192u
 
 void* gxs_alloc(GxsRun run, u32 payload_size)
 {

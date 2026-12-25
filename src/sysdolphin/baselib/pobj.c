@@ -1194,31 +1194,41 @@ static void SetupEnvelopeModelMtx(HSD_PObj* pobj, Mtx vmtx, Mtx pmtx,
             if (skin.pos == NULL && skin.world_nrm != NULL &&
                 (flags & SETUP_NORMAL))
             {
-                const f32 d00 = vmtx[0][0] * vmtx[0][0] +
-                                vmtx[0][1] * vmtx[0][1] +
-                                vmtx[0][2] * vmtx[0][2];
-                const f32 d11 = vmtx[1][0] * vmtx[1][0] +
-                                vmtx[1][1] * vmtx[1][1] +
-                                vmtx[1][2] * vmtx[1][2];
-                const f32 d22 = vmtx[2][0] * vmtx[2][0] +
-                                vmtx[2][1] * vmtx[2][1] +
-                                vmtx[2][2] * vmtx[2][2];
-                const f32 d01 = vmtx[0][0] * vmtx[1][0] +
-                                vmtx[0][1] * vmtx[1][1] +
-                                vmtx[0][2] * vmtx[1][2];
-                const f32 d02 = vmtx[0][0] * vmtx[2][0] +
-                                vmtx[0][1] * vmtx[2][1] +
-                                vmtx[0][2] * vmtx[2][2];
-                const f32 d12 = vmtx[1][0] * vmtx[2][0] +
-                                vmtx[1][1] * vmtx[2][1] +
-                                vmtx[1][2] * vmtx[2][2];
-                rigid_view =
-                    fabsf_bitwise(d00 - 1.0f) < 1e-3f &&
-                    fabsf_bitwise(d11 - 1.0f) < 1e-3f &&
-                    fabsf_bitwise(d22 - 1.0f) < 1e-3f &&
-                    fabsf_bitwise(d01) < 1e-3f &&
-                    fabsf_bitwise(d02) < 1e-3f &&
-                    fabsf_bitwise(d12) < 1e-3f;
+                static int cached_valid;
+                static Mtx cached_vmtx;
+                static int cached_rigid;
+                if (cached_valid && memcmp(cached_vmtx, vmtx, sizeof(Mtx)) == 0) {
+                    rigid_view = cached_rigid;
+                } else {
+                    const f32 d00 = vmtx[0][0] * vmtx[0][0] +
+                                    vmtx[0][1] * vmtx[0][1] +
+                                    vmtx[0][2] * vmtx[0][2];
+                    const f32 d11 = vmtx[1][0] * vmtx[1][0] +
+                                    vmtx[1][1] * vmtx[1][1] +
+                                    vmtx[1][2] * vmtx[1][2];
+                    const f32 d22 = vmtx[2][0] * vmtx[2][0] +
+                                    vmtx[2][1] * vmtx[2][1] +
+                                    vmtx[2][2] * vmtx[2][2];
+                    const f32 d01 = vmtx[0][0] * vmtx[1][0] +
+                                    vmtx[0][1] * vmtx[1][1] +
+                                    vmtx[0][2] * vmtx[1][2];
+                    const f32 d02 = vmtx[0][0] * vmtx[2][0] +
+                                    vmtx[0][1] * vmtx[2][1] +
+                                    vmtx[0][2] * vmtx[2][2];
+                    const f32 d12 = vmtx[1][0] * vmtx[2][0] +
+                                    vmtx[1][1] * vmtx[2][1] +
+                                    vmtx[1][2] * vmtx[2][2];
+                    rigid_view =
+                        fabsf_bitwise(d00 - 1.0f) < 1e-3f &&
+                        fabsf_bitwise(d11 - 1.0f) < 1e-3f &&
+                        fabsf_bitwise(d22 - 1.0f) < 1e-3f &&
+                        fabsf_bitwise(d01) < 1e-3f &&
+                        fabsf_bitwise(d02) < 1e-3f &&
+                        fabsf_bitwise(d12) < 1e-3f;
+                    MTXCopy(vmtx, cached_vmtx);
+                    cached_rigid = rigid_view;
+                    cached_valid = 1;
+                }
             }
             for (MtxIdx = 0; MtxIdx < skin.count; MtxIdx++) {
                 Mtx tmp;

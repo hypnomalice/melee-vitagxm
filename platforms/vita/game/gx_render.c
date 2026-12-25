@@ -2405,26 +2405,30 @@ static bool key_uses_tex_palette(const GxrVtxKey* key)
     return false;
 }
 
-/* uTex components: one 3-row matrix per texgen, or the full array when a
- * texgen picks one of GX_TEXMTX0..9 per vertex. */
-static u32 tex_uniform_comps(const GxrVtxKey* key)
+/* uTex components: one 3-row matrix per texgen, or the full array up to
+ * mtx_slots when a texgen picks one of GX_TEXMTX0..9 per vertex. */
+static u32 tex_uniform_comps(const GxrVtxKey* key, u32 mtx_slots)
 {
-    return key_uses_tex_palette(key)
-        ? (GXR_TEX_PALETTE_ROW + 30u) * 4u : key->texgen_count * 12u;
+    if (!key_uses_tex_palette(key)) return key->texgen_count * 12u;
+    if (mtx_slots == 0u || mtx_slots > 10u) mtx_slots = 10u;
+    return (GXR_TEX_PALETTE_ROW + mtx_slots * 3u) * 4u;
 }
 
 /* Uniform block layout shared by the synchronous path and queued jobs. */
-static u32 gpu_uniform_layout(const GxrVtxKey* vkey, bool point_draw,
-                              u32* mtx_comps, u32* tg_comps, u32* light_comps)
+static u32 gpu_uniform_layout(const GxrVtxKey* vkey, u32 mtx_slots,
+                              bool point_draw, u32* mtx_comps, u32* tex_comps,
+                              u32* tg_comps, u32* light_comps)
 {
     const u32 lights_used = (u32) (vkey->chan[0].lights | vkey->chan[1].lights |
                                    vkey->chan[2].lights | vkey->chan[3].lights);
     u32 top = 8u;
     while (top > 0u && (lights_used & (1u << (top - 1u))) == 0u) --top;
-    *mtx_comps = vkey->has_mtxidx ? 120u : 12u;
+    if (mtx_slots == 0u || mtx_slots > 10u) mtx_slots = 10u;
+    *mtx_comps = vkey->has_mtxidx ? mtx_slots * 12u : 12u;
+    *tex_comps = tex_uniform_comps(vkey, mtx_slots);
     *tg_comps = vkey->texgen_count * 12u;
     *light_comps = top * 20u;
-    return 2u * *mtx_comps + 16u + tex_uniform_comps(vkey) + *tg_comps +
+    return 2u * *mtx_comps + 16u + *tex_comps + *tg_comps +
            *light_comps + 16u +
            (point_draw ? 4u : 0u);
 }
@@ -2456,14 +2460,14 @@ static bool gxr_draw_gpu_impl(const GxrDraw* draw, const GxrVtxKey* vkey,
                               const GxrPointParams* point,
                               const GxrGpuVertex* vertices,
                               const u16* indices, u32 count, u8 cull,
-                              const f32* packed)
+                              const f32* packed, u32 mtx_slots)
 {
     static GxrVtxProgram* last_vp;
     GxrVtxProgram* vp;
     GxrProgram* program;
     SceGxmFragmentProgram* fragment;
     RqDraw* d;
-    u32 mtx_comps, tg_comps, light_comps = 0, total;
+    u32 mtx_comps, tex_comps, tg_comps, light_comps = 0, total;
     const bool point_draw = point != NULL;
     const u8 point_tex_mask = point_draw ? point->tex_offset_mask : 0u;
     if (!s_ready || draw == NULL || vertices == NULL || indices == NULL || count == 0)
@@ -2486,8 +2490,8 @@ static bool gxr_draw_gpu_impl(const GxrDraw* draw, const GxrVtxKey* vkey,
     if (fragment == NULL) { ++s_stats.fallback; return false; }
     GXR_SUBZONE_END(GXR_ZONE_FRAGMENT_PROGRAM);
 
-    total = gpu_uniform_layout(vkey, point_draw, &mtx_comps, &tg_comps,
-                               &light_comps);
+    total = gpu_uniform_layout(vkey, mtx_slots, point_draw, &mtx_comps,
+                               &tex_comps, &tg_comps, &light_comps);
     d = melee_vita_rq_push_direct(exec_draw, sizeof(RqDraw) + total * sizeof(f32));
     if (d == NULL) return false;
     memset(d, 0, sizeof(*d));
@@ -2506,7 +2510,7 @@ static bool gxr_draw_gpu_impl(const GxrDraw* draw, const GxrVtxKey* vkey,
     d->line_width = draw->line_width < 1.0f ? 1u : (u32) (draw->line_width + 0.5f);
     d->mtx_comps = (u16) mtx_comps;
     d->tg_comps = (u16) tg_comps;
-    d->tex_comps = (u16) tex_uniform_comps(vkey);
+    d->tex_comps = (u16) tex_comps;
     d->light_comps = (u16) light_comps;
     d->point_comps = point_draw ? 4u : 0u;
     memcpy(d->registers, draw->registers, sizeof(d->registers));
@@ -2523,7 +2527,7 @@ static bool gxr_draw_gpu_impl(const GxrDraw* draw, const GxrVtxKey* vkey,
         memcpy(d->uniforms, packed, total * sizeof(f32));
     else
         pack_gpu_uniforms(d->uniforms, u, point, mtx_comps,
-                          tex_uniform_comps(vkey), tg_comps, light_comps);
+                          tex_comps, tg_comps, light_comps);
     GXR_SUBZONE_END(GXR_ZONE_UNIFORM_COPY);
     melee_vita_profiler_record_duration(39u, 1u);
     ++s_stats.draws;
@@ -2816,7 +2820,8 @@ typedef struct GxrGpuJob {
     u32 count;
     u8 has_point;
     u8 cull;
-    u16 reserved;
+    u8 mtx_slots;
+    u8 reserved;
     GxrPackedDraw draw;
     u8 data[]; /* packed draw, then uniforms (4-byte aligned) */
 } GxrGpuJob;
@@ -2829,7 +2834,8 @@ static void run_gpu_job(void* payload)
     (void) gxr_draw_gpu_impl(&draw, &job->vkey, NULL,
                              job->has_point ? &job->point : NULL,
                              job->vertices, job->indices, job->count,
-                             job->cull, (const f32*) uniforms);
+                             job->cull, (const f32*) uniforms,
+                             job->mtx_slots);
 }
 
 static bool submit_gpu(const GxrDraw* draw, const GxrVtxKey* vkey,
@@ -2841,7 +2847,7 @@ static bool submit_gpu(const GxrDraw* draw, const GxrVtxKey* vkey,
     bool ok;
     if (!gxs_active())
         return gxr_draw_gpu_impl(draw, vkey, u, point, vertices, indices,
-                                 count, cull, NULL);
+                                 count, cull, NULL, 10u);
     if (!s_ready || draw == NULL || vkey == NULL || u == NULL ||
         vertices == NULL || indices == NULL || count == 0)
         return false;
@@ -2850,8 +2856,9 @@ static bool submit_gpu(const GxrDraw* draw, const GxrVtxKey* vkey,
     hash = known_hash(draw, vkey, sizeof(*vkey),
                       point != NULL ? 0x100u | point->tex_offset_mask : 0u);
     if (known_has(hash)) {
-        u32 mtx_comps, tg_comps, light_comps;
-        const u32 total = gpu_uniform_layout(vkey, point != NULL, &mtx_comps,
+        u32 mtx_comps, tex_comps, tg_comps, light_comps;
+        const u32 total = gpu_uniform_layout(vkey, 10u, point != NULL,
+                                             &mtx_comps, &tex_comps,
                                              &tg_comps, &light_comps);
         u8 mask, textures;
         const u32 extra = packed_draw_extra(draw, &mask, &textures);
@@ -2865,18 +2872,165 @@ static bool submit_gpu(const GxrDraw* draw, const GxrVtxKey* vkey,
             if (point != NULL) job->point = *point;
             job->has_point = point != NULL;
             job->cull = cull;
+            job->mtx_slots = 10u;
+            job->reserved = 0u;
             job->vertices = vertices;
             job->indices = indices;
             job->count = count;
             pack_gpu_uniforms((f32*) (job->data + extra), u, point, mtx_comps,
-                              tex_uniform_comps(vkey), tg_comps, light_comps);
+                              tex_comps, tg_comps, light_comps);
             return true;
         }
     }
     melee_vita_profiler_record_duration(60u, 1u);
     gxs_drain();
     ok = gxr_draw_gpu_impl(draw, vkey, u, point, vertices, indices, count,
-                           cull, NULL);
+                           cull, NULL, 10u);
+    if (ok) known_add(hash);
+    return ok;
+}
+
+/* Writes the variable part using a precomputed key_length. */
+static void pack_draw_known(GxrPackedDraw* header, u8* out,
+                            const GxrDraw* draw, u32 key_length)
+{
+    header->key_length = (u16) key_length;
+    memcpy(header->fixed, (const u8*) draw + GXR_DRAW_FIXED_OFFSET,
+           GXR_DRAW_FIXED_SIZE);
+    memcpy(out, &draw->key, key_length);
+    out += (key_length + 3u) & ~3u;
+    for (u32 m = header->texture_mask; m != 0u; m &= m - 1u) {
+        const u32 map = (u32) __builtin_ctz(m);
+        memcpy(out, &draw->textures[map], sizeof(MeleeVitaTextureSource));
+        out += sizeof(MeleeVitaTextureSource);
+    }
+}
+
+/* Cached fragment-half hash & packed-draw metadata plus an 8-slot direct
+ * cache for (frag_gen, vtx_uid, salt) -> known_hash on core 0. */
+#define GXR_DIRECT_VTX_SLOTS 8u
+static struct {
+    u32 frag_gen;
+    u32 salt;
+    u32 hash_a;
+    u32 hash_b;
+    u32 key_length;
+    u32 extra;
+    u8 mask;
+    u8 textures;
+    struct {
+        u32 frag_gen;
+        u32 vtx_uid;
+        u32 salt;
+        u64 hash;
+    } pair[GXR_DIRECT_VTX_SLOTS];
+} s_direct_cache;
+
+bool gxr_draw_gpu_direct(const GxrDraw* draw, const GxrVtxKey* vkey,
+                         u32 mtx_slots, u32 frag_gen, u32 vtx_uid,
+                         GxrPackUniformsFn pack_fn, void* pack_ctx,
+                         const GxrPointParams* point,
+                         const GxrGpuVertex* vertices, const u16* indices,
+                         u32 count, u8 cull)
+{
+    u64 hash;
+    bool ok;
+    u32 mtx_comps, tex_comps, tg_comps, light_comps, total;
+    const u32 salt = point != NULL ? 0x100u | point->tex_offset_mask : 0u;
+    if (!s_ready || draw == NULL || vkey == NULL || pack_fn == NULL ||
+        vertices == NULL || indices == NULL || count == 0)
+        return false;
+    if (point != NULL && vkey->has_mtxidx) return false;
+    if (cull == GXR_CULL_ALL) return true;
+    if (mtx_slots == 0u || mtx_slots > 10u) mtx_slots = 10u;
+
+    total = gpu_uniform_layout(vkey, mtx_slots, point != NULL, &mtx_comps,
+                               &tex_comps, &tg_comps, &light_comps);
+
+    if (!gxs_active()) {
+        f32 packed[768];
+        pack_fn(packed, pack_ctx, mtx_comps, tex_comps, tg_comps, light_comps);
+        return gxr_draw_gpu_impl(draw, vkey, NULL, point, vertices, indices,
+                                 count, cull, packed, mtx_slots);
+    }
+
+    if (frag_gen == 0u || s_direct_cache.frag_gen != frag_gen ||
+        s_direct_cache.salt != salt) {
+        u32 a = 2166136261u ^ salt;
+        u32 b = 0x9747b28cu + salt;
+        const u32 key_length = shader_key_used_length(&draw->key);
+        u8 mask = 0u, textures = 0u;
+        for (u32 map = 0; map < GXR_MAX_TEXMAPS; ++map) {
+            if (draw->texture_valid[map]) {
+                mask |= (u8) (1u << map);
+                ++textures;
+            }
+        }
+        known_mix(&a, &b, (const u8*) &draw->key, key_length);
+        known_mix(&a, &b, &draw->blend_mode, 6u);
+        s_direct_cache.frag_gen = frag_gen;
+        s_direct_cache.salt = salt;
+        s_direct_cache.hash_a = a;
+        s_direct_cache.hash_b = b;
+        s_direct_cache.key_length = key_length;
+        s_direct_cache.mask = mask;
+        s_direct_cache.textures = textures;
+        s_direct_cache.extra = ((key_length + 3u) & ~3u) +
+            textures * (u32) sizeof(MeleeVitaTextureSource);
+    }
+
+    {
+        const u32 pslot = (frag_gen ^ vtx_uid) & (GXR_DIRECT_VTX_SLOTS - 1u);
+        if (frag_gen != 0u && vtx_uid != 0u &&
+            s_direct_cache.pair[pslot].frag_gen == frag_gen &&
+            s_direct_cache.pair[pslot].vtx_uid == vtx_uid &&
+            s_direct_cache.pair[pslot].salt == salt) {
+            hash = s_direct_cache.pair[pslot].hash;
+        } else {
+            u32 a = s_direct_cache.hash_a;
+            u32 b = s_direct_cache.hash_b;
+            known_mix(&a, &b, (const u8*) vkey, sizeof(*vkey));
+            hash = ((u64) a << 32 | b) | 1u;
+            if (frag_gen != 0u && vtx_uid != 0u) {
+                s_direct_cache.pair[pslot].frag_gen = frag_gen;
+                s_direct_cache.pair[pslot].vtx_uid = vtx_uid;
+                s_direct_cache.pair[pslot].salt = salt;
+                s_direct_cache.pair[pslot].hash = hash;
+            }
+        }
+    }
+
+    if (known_has(hash)) {
+        const u32 extra = s_direct_cache.extra;
+        GxrGpuJob* job = gxs_alloc(
+            run_gpu_job, sizeof(GxrGpuJob) + extra + total * sizeof(f32));
+        if (job != NULL) {
+            job->draw.texture_mask = s_direct_cache.mask;
+            job->draw.texture_count = s_direct_cache.textures;
+            pack_draw_known(&job->draw, job->data, draw,
+                            s_direct_cache.key_length);
+            job->vkey = *vkey;
+            if (point != NULL) job->point = *point;
+            job->has_point = point != NULL;
+            job->cull = cull;
+            job->mtx_slots = (u8) mtx_slots;
+            job->reserved = 0u;
+            job->vertices = vertices;
+            job->indices = indices;
+            job->count = count;
+            pack_fn((f32*) (job->data + extra), pack_ctx, mtx_comps,
+                    tex_comps, tg_comps, light_comps);
+            return true;
+        }
+    }
+    melee_vita_profiler_record_duration(60u, 1u);
+    gxs_drain();
+    {
+        f32 packed[768];
+        pack_fn(packed, pack_ctx, mtx_comps, tex_comps, tg_comps, light_comps);
+        ok = gxr_draw_gpu_impl(draw, vkey, NULL, point, vertices, indices,
+                               count, cull, packed, mtx_slots);
+    }
     if (ok) known_add(hash);
     return ok;
 }

@@ -1067,16 +1067,65 @@ static struct {
 } s_ind;
 static struct { u8 stage, format, bias, matrix; } s_tev_ind[GX_MAX_TEVSTAGE];
 
+/* Monotonic state generation counters for fill_gxr_draw / fill_vertex_key
+ * dirty tracking and gxr_draw_gpu_direct fragment-hash memoization. */
+static u32 s_frag_key_gen = 1u;
+static u32 s_frag_const_gen = 1u;
+static u32 s_tex_gen = 1u;
+static u32 s_vtx_key_gen = 1u;
+static u32 s_cached_frag_key_gen;
+static u32 s_cached_frag_const_gen;
+static u32 s_cached_tex_gen;
+static u8 s_cached_tex_mask;
+static u8 s_cached_stage_count = GXR_MAX_STAGES;
+
 static void fill_gxr_draw(GxrDraw* draw)
 {
     u32 i;
     bool ztex_active;
     bool indirect_done = false;
+    const bool is_static_draw = (draw == &s_gxr_draw);
+    if (is_static_draw && s_cached_frag_key_gen == s_frag_key_gen) {
+        bool tex_ok = true;
+        if (s_cached_tex_gen != s_tex_gen) {
+            for (u32 m = s_cached_tex_mask; m != 0u; m &= m - 1u) {
+                const u32 map = (u32) __builtin_ctz(m);
+                if (!texture_source_for_map(map, &draw->textures[map])) {
+                    tex_ok = false;
+                    break;
+                }
+            }
+            if (tex_ok) s_cached_tex_gen = s_tex_gen;
+            else ++s_frag_key_gen;
+        }
+        if (tex_ok) {
+            if (s_cached_frag_const_gen != s_frag_const_gen) {
+                memcpy(draw->fog_color, s_gx.fog_color_f, sizeof(draw->fog_color));
+                draw->fog_params[0] = s_gx.fog_a;
+                draw->fog_params[1] = s_gx.fog_b;
+                draw->fog_params[2] = s_gx.fog_c;
+                draw->fog_params[3] = s_gx.fog_inv_range;
+                memcpy(draw->registers, s_gx.tev_registers_f, sizeof(draw->registers));
+                memcpy(draw->konst, s_gx.tev_kcolors_f, sizeof(draw->konst));
+                s_cached_frag_const_gen = s_frag_const_gen;
+            }
+            return;
+        }
+    }
     const u8 stage_count = s_gx.tev_stage_count == 0 ? 1u :
         (u8) (s_gx.tev_stage_count > GXR_MAX_STAGES ? GXR_MAX_STAGES : s_gx.tev_stage_count);
-    /* Zero the entire GxrShaderKey (including unused tail stages) so
-     * find_program()'s full-struct fnv1a hash matches app0:/shadercache/warm5.bin. */
-    memset(&draw->key, 0, sizeof(draw->key));
+    /* Zero the active prefix (and any stages shrunk since the previous draw)
+     * so unused tail stages stay zero and find_program()'s full-struct fnv1a
+     * hash matches app0:/shadercache/warm5.bin. */
+    if (is_static_draw) {
+        const u8 clear_stages =
+            stage_count > s_cached_stage_count ? stage_count : s_cached_stage_count;
+        memset(&draw->key, 0,
+               offsetof(GxrShaderKey, stages) +
+                   (size_t) clear_stages * sizeof(GxrStage));
+    } else {
+        memset(&draw->key, 0, sizeof(draw->key));
+    }
     draw->key.stage_count = stage_count;
     draw->key.alpha_comp[0] = s_gx.alpha_comp[0];
     draw->key.alpha_comp[1] = s_gx.alpha_comp[1];
@@ -1230,6 +1279,16 @@ static void fill_gxr_draw(GxrDraw* draw)
     }
     memcpy(draw->registers, s_gx.tev_registers_f, sizeof(draw->registers));
     memcpy(draw->konst, s_gx.tev_kcolors_f, sizeof(draw->konst));
+    if (is_static_draw) {
+        u8 tmask = 0u;
+        for (u32 map = 0; map < GXR_MAX_TEXMAPS; ++map)
+            if (draw->texture_valid[map]) tmask |= (u8) (1u << map);
+        s_cached_tex_mask = tmask;
+        s_cached_stage_count = stage_count;
+        s_cached_frag_key_gen = s_frag_key_gen;
+        s_cached_frag_const_gen = s_frag_const_gen;
+        s_cached_tex_gen = s_tex_gen;
+    }
 #ifdef MELEE_VITA_RENDER_TRACE
     {
         static u32 signatures[4096];
@@ -1768,6 +1827,10 @@ GXFifoObj* GXInit(void* base, u32 size)
         s_gx.texture_generators[i].matrix = GX_IDENTITY;
         s_gx.texture_generators[i].post_matrix = GX_PTIDENTITY;
     }
+    ++s_frag_key_gen;
+    ++s_frag_const_gen;
+    ++s_vtx_key_gen;
+    s_cached_stage_count = GXR_MAX_STAGES;
     return &s_gx.fifo;
 }
 
@@ -1897,6 +1960,7 @@ void GXSetMisc(GXMiscToken token, u32 value) { (void) token; (void) value; }
 void GXSetProjection(const void* matrix, GXProjectionType type)
 {
     const f32 (*m)[4] = matrix;
+    if (s_gx.projection[0] != (f32) type) ++s_vtx_key_gen;
     s_gx.projection[0] = (f32) type;
     s_gx.projection[1] = m[0][0];
     s_gx.projection[2] = type == GX_ORTHOGRAPHIC ? m[0][3] : m[0][2];
@@ -1908,7 +1972,10 @@ void GXSetProjection(const void* matrix, GXProjectionType type)
 
 void GXSetProjectionv(const f32* projection)
 {
-    if (projection != NULL) memcpy(s_gx.projection, projection, sizeof(s_gx.projection));
+    if (projection != NULL) {
+        if (s_gx.projection[0] != projection[0]) ++s_vtx_key_gen;
+        memcpy(s_gx.projection, projection, sizeof(s_gx.projection));
+    }
 }
 
 void GXGetProjectionv(f32* projection)
@@ -2025,6 +2092,13 @@ static u32 s_vtx_fmt_gen = 1;
 static u32 s_dl_fmt_gen, s_dl_fmt_hash;
 static u32 s_dl_array_mask;
 static u32 s_array_epoch = 1;
+static u32 s_immutable_array_epoch = 1;
+
+void melee_vita_gx_on_dc_flush(void)
+{
+    ++s_array_epoch;
+    ++s_immutable_array_epoch;
+}
 static void forget_array_hash(const void* data);
 
 void GXClearVtxDesc(void) { memset(s_gx.descriptors, 0, sizeof(s_gx.descriptors)); ++s_vtx_fmt_gen; ++s_vtx_state_gen; }
@@ -2113,10 +2187,14 @@ void GXSetArray(GXAttr attr, const void* data, u32 size, u8 stride, bool little_
     if (valid_attr(attr)) {
         if (s_gx.arrays[attr].data != data || s_gx.arrays[attr].size != size ||
             s_gx.arrays[attr].stride != stride) ++s_vtx_state_gen;
-        /* Buffers are often rewritten before being bound again (skinning,
-         * shape animation), so cached content hashes go stale here. */
-        ++s_array_epoch;
-        forget_array_hash(data);
+        /* Dynamic little-endian buffers may be rewritten mid-frame; static
+         * big-endian archive arrays are validated once per frame (GXCopyDisp
+         * and GXInvalidateVtxCache bump s_array_epoch). */
+        if (little_endian) {
+            ++s_array_epoch;
+            ++s_immutable_array_epoch;
+            forget_array_hash(data);
+        }
         s_gx.arrays[attr].data = data;
         s_gx.arrays[attr].size = size;
         s_gx.arrays[attr].stride = stride;
@@ -2128,7 +2206,7 @@ void GXSetLineWidth(u8 width, GXTexOffset offset) { s_gx.line_width = width; s_g
 void GXSetPointSize(u8 size, GXTexOffset offset) { s_gx.point_size = size; s_gx.point_offset = offset; }
 void GXGetLineWidth(u8* width, GXTexOffset* offset) { if (width) *width = s_gx.line_width; if (offset) *offset = s_gx.line_offset; }
 void GXGetPointSize(u8* size, GXTexOffset* offset) { if (size) *size = s_gx.point_size; if (offset) *offset = s_gx.point_offset; }
-void GXInvalidateVtxCache(void) {}
+void GXInvalidateVtxCache(void) { ++s_array_epoch; }
 void GXEnableTexOffsets(GXTexCoordID coord, GXBool lines, GXBool points)
 {
     if ((unsigned) coord < GXR_MAX_TEXCOORDS) {
@@ -2137,17 +2215,28 @@ void GXEnableTexOffsets(GXTexCoordID coord, GXBool lines, GXBool points)
     }
 }
 void GXSetNumTexGens(u8 count)
-{ s_gx.texture_generator_count = count > GX_MAX_TEXCOORD ? GX_MAX_TEXCOORD : count; }
+{
+    const u8 clamped = count > GX_MAX_TEXCOORD ? GX_MAX_TEXCOORD : count;
+    if (s_gx.texture_generator_count != clamped) {
+        s_gx.texture_generator_count = clamped;
+        ++s_vtx_key_gen;
+    }
+}
 void GXSetTexCoordGen2(GXTexCoordID dst, GXTexGenType type, GXTexGenSrc src,
                        u32 matrix, GXBool normalize, u32 post_matrix)
 {
     if ((unsigned) dst < GX_MAX_TEXCOORD) {
         VitaTexGenState* generator = &s_gx.texture_generators[dst];
-        generator->type = type;
-        generator->source = src;
-        generator->matrix = matrix;
-        generator->normalize = normalize;
-        generator->post_matrix = post_matrix;
+        if (generator->type != type || generator->source != src ||
+            generator->matrix != matrix || generator->normalize != normalize ||
+            generator->post_matrix != post_matrix) {
+            generator->type = type;
+            generator->source = src;
+            generator->matrix = matrix;
+            generator->normalize = normalize;
+            generator->post_matrix = post_matrix;
+            ++s_vtx_key_gen;
+        }
     }
 }
 
@@ -2237,7 +2326,7 @@ static bool decode_indexed_nbt3(VitaDecodedVertex* vertex,
  * ------------------------------------------------------------------------ */
 
 #define DL_CACHE_BUCKETS 2048u
-#define ARRAY_HASH_SLOTS 512u
+#define ARRAY_HASH_SLOTS 1024u
 
 typedef struct DlCacheEntry {
     const void* list;
@@ -2255,6 +2344,7 @@ typedef struct DlCacheEntry {
     u32 tri_count, line_count, point_count;
     u32 vertex_count;
     u8 has_mtxidx;
+    u8 mtx_slots;
     u8 immutable_bytecode;
     u8 array_count;
     u8 tex_palette[GX_MAX_TEXCOORD];
@@ -2803,6 +2893,16 @@ static DlCacheEntry* build_dl_entry(
     e->line_count = lines.count;
     e->point_count = points.count;
     e->has_mtxidx = has_mtxidx;
+    if (has_mtxidx) {
+        u32 max_slot = 0u;
+        for (u32 vi = 0; vi < total; ++vi) {
+            const u32 slot = matrix_slot((u32) (s_build_vertices[vi].mtx + 0.01f));
+            if (slot > max_slot) max_slot = slot;
+        }
+        e->mtx_slots = (u8) (max_slot < 9u ? max_slot + 1u : 10u);
+    } else {
+        e->mtx_slots = 1u;
+    }
     for (u32 n = 0; n < GX_MAX_TEXCOORD; ++n) {
         const u8 mode = s_decode_tex_palette[n];
         e->tex_palette[n] = mode == 1u || mode == 2u ? mode : 0u;
@@ -3302,6 +3402,160 @@ static bool draw_bump_display_list_gpu(
     }
 }
 
+typedef struct VitaDirectPackCtx {
+    const GxrVtxKey* key;
+    const GxrPointParams* point;
+    u32 mtx_slots;
+} VitaDirectPackCtx;
+
+static u32 fill_vertex_key_cached(GxrVtxKey* key, bool has_mtxidx,
+                                  const u8* tex_palette)
+{
+    static u32 cached_gen;
+    static u32 cached_uid = 1u;
+    static bool cached_mtxidx;
+    static u8 cached_palette[GX_MAX_TEXCOORD];
+    static GxrVtxKey cached_key;
+    static const u8 zero_palette[GX_MAX_TEXCOORD] = { 0 };
+    const u8* pal = (has_mtxidx && tex_palette != NULL) ? tex_palette : zero_palette;
+    if (cached_gen == s_vtx_key_gen && cached_mtxidx == has_mtxidx &&
+        (!has_mtxidx || memcmp(cached_palette, pal, sizeof(cached_palette)) == 0)) {
+        *key = cached_key;
+        return cached_uid;
+    }
+    memset(key, 0, sizeof(*key));
+    key->has_mtxidx = has_mtxidx ? 1u : 0u;
+    key->perspective = s_gx.projection[0] == (f32) GX_PERSPECTIVE ? 1u : 0u;
+    key->channel_count = s_gx.channel_count > 2 ? 2u : s_gx.channel_count;
+    key->texgen_count = s_gx.texture_generator_count > GXR_MAX_TEXCOORDS
+        ? GXR_MAX_TEXCOORDS : s_gx.texture_generator_count;
+    for (u32 i = 0; i < 4u; ++i) {
+        const VitaChanCtrl* c = &s_gx.channels[i];
+        GxrVtxChan* k = &key->chan[i];
+        if ((i % 2u) >= key->channel_count) continue;
+        k->mat_src = c->material_source;
+        k->enabled = c->enabled ? 1u : 0u;
+        if (k->enabled) {
+            k->amb_src = c->ambient_source;
+            k->lights = (u8) c->lights;
+            k->diffuse = c->lights ? c->diffuse : 0u;
+            k->atten = c->lights ? c->attenuation : 0u;
+        }
+    }
+    for (u32 i = 0; i < key->texgen_count; ++i) {
+        const VitaTexGenState* g = &s_gx.texture_generators[i];
+        GxrVtxTexGen* k = &key->tg[i];
+        k->type = g->type == GX_TG_MTX2x4 ? GX_TG_MTX2x4 : GX_TG_MTX3x4;
+        k->source = (u8) g->source;
+        if (g->matrix != GX_IDENTITY &&
+            (g->matrix < GX_TEXMTX0 || g->matrix / 3u < 20u)) {
+            k->has_matrix = 1u;
+        }
+        if (has_mtxidx && pal[i] != 0u) {
+            k->palette = pal[i];
+            k->has_matrix = 1u;
+        }
+        if (g->post_matrix != GX_PTIDENTITY && g->post_matrix >= GX_PTTEXMTX0 &&
+            (g->post_matrix - GX_PTTEXMTX0) / 3u < 20u) {
+            k->has_post = 1u;
+            k->normalize = g->normalize ? 1u : 0u;
+        }
+    }
+    cached_gen = s_vtx_key_gen;
+    cached_mtxidx = has_mtxidx;
+    if (has_mtxidx) memcpy(cached_palette, pal, sizeof(cached_palette));
+    if (memcmp(&cached_key, key, sizeof(*key)) != 0) {
+        cached_key = *key;
+        if (++cached_uid == 0u) cached_uid = 1u;
+    }
+    return cached_uid;
+}
+
+static void pack_gx_vtx_uniforms(f32* out, void* raw_ctx, u32 mtx_comps,
+                                 u32 tex_comps, u32 tg_comps, u32 light_comps)
+{
+    const VitaDirectPackCtx* ctx = (const VitaDirectPackCtx*) raw_ctx;
+    const GxrVtxKey* key = ctx->key;
+    const f32* v = s_gx.viewport;
+    f32 scale, offset, yscale;
+    if (key->has_mtxidx) {
+        memcpy(out, s_gx.position_matrices, mtx_comps * sizeof(f32));
+        out += mtx_comps;
+        memcpy(out, s_gx.normal_matrices, mtx_comps * sizeof(f32));
+        out += mtx_comps;
+    } else {
+        const unsigned cur = matrix_slot(s_gx.current_matrix);
+        memcpy(out, s_gx.position_matrices[cur], 12u * sizeof(f32));
+        out += 12u;
+        memcpy(out, s_gx.normal_matrices[cur], 12u * sizeof(f32));
+        out += 12u;
+    }
+    out[0] = s_gx.projection[1]; out[1] = s_gx.projection[2];
+    out[2] = s_gx.projection[3]; out[3] = s_gx.projection[4];
+    out[4] = s_gx.projection[5]; out[5] = s_gx.projection[6];
+    screen_mapping(&scale, &offset, &yscale);
+    out[6] = (offset + scale * (v[0] + v[2] * 0.5f)) / s_render_target.half_w - 1.0f;
+    out[7] = scale * v[2] * 0.5f / s_render_target.half_w;
+    out[8] = 1.0f - yscale * (v[1] + v[3] * 0.5f) / s_render_target.half_h;
+    out[9] = yscale * v[3] * 0.5f / s_render_target.half_h;
+    out[10] = v[5];
+    out[11] = v[5] - v[4];
+    out[12] = out[13] = out[14] = 0.0f;
+    out[15] = (f32) matrix_slot(s_gx.current_matrix);
+    out += 16u;
+    if (tex_comps > 0u) {
+        for (u32 i = 0; i < key->texgen_count; ++i) {
+            const GxrVtxTexGen* k = &key->tg[i];
+            if (k->has_matrix && k->palette == 0u) {
+                const u32 mid = s_gx.texture_generators[i].matrix;
+                const f32* m = mid < GX_TEXMTX0
+                    ? &s_gx.position_matrices[matrix_slot(mid)][0][0]
+                    : &s_gx.texture_matrices[mid / 3u][0][0];
+                memcpy(out + i * 12u, m, 12u * sizeof(f32));
+            }
+        }
+        if (tex_comps > tg_comps) {
+            const u32 pal_comps = ctx->mtx_slots * 12u;
+            memcpy(out + GXR_TEX_PALETTE_ROW * 4u,
+                   s_gx.texture_matrices[10], pal_comps * sizeof(f32));
+        }
+        out += tex_comps;
+    }
+    if (tg_comps > 0u) {
+        for (u32 i = 0; i < key->texgen_count; ++i) {
+            if (key->tg[i].has_post) {
+                const u32 slot =
+                    (s_gx.texture_generators[i].post_matrix - GX_PTTEXMTX0) / 3u;
+                memcpy(out + i * 12u, s_gx.post_matrices[slot],
+                       12u * sizeof(f32));
+            }
+        }
+        out += tg_comps;
+    }
+    if (light_comps > 0u) {
+        const u32 light_top = light_comps / 20u;
+        for (u32 l = 0; l < light_top; ++l) {
+            const VitaLightObj* o = &s_gx.lights[l];
+            memcpy(out, s_gx.light_colors_f[l], 4u * sizeof(f32));
+            out[4] = o->px; out[5] = o->py; out[6] = o->pz; out[7] = 1.0f;
+            out[8] = o->nx; out[9] = o->ny; out[10] = o->nz; out[11] = 0.0f;
+            out[12] = o->a0; out[13] = o->a1; out[14] = o->a2; out[15] = 0.0f;
+            out[16] = o->k0; out[17] = o->k1; out[18] = o->k2; out[19] = 0.0f;
+            out += 20u;
+        }
+    }
+    memcpy(out, s_gx.material_colors_f, 8u * sizeof(f32));
+    out += 8u;
+    memcpy(out, s_gx.ambient_colors_f, 8u * sizeof(f32));
+    out += 8u;
+    if (ctx->point != NULL) {
+        out[0] = ctx->point->clip_half_x;
+        out[1] = ctx->point->clip_half_y;
+        out[2] = ctx->point->tex_span;
+        out[3] = 0.0f;
+    }
+}
+
 static bool draw_display_list_gpu(
     const void* list, u32 bytes, bool immutable_bytecode)
     __attribute__((unused));
@@ -3354,9 +3608,11 @@ static bool draw_display_list_gpu(
             break;
     {
         const u64 t0 = GX_PROF_NOW();
-        if (e != NULL && e->validated_frame != s_array_epoch) {
+        const u32 target_epoch = immutable_bytecode ? s_immutable_array_epoch
+                                                    : s_array_epoch;
+        if (e != NULL && e->validated_frame != target_epoch) {
             const u32 h = entry_content_hash(e, false);
-            e->validated_frame = s_array_epoch;
+            e->validated_frame = target_epoch;
             if (h != e->content_hash) {
                 /* Contents changed (skinning/shape animation): rebuild. */
                 DlCacheEntry** link = &s_dl_cache[bucket];
@@ -3383,7 +3639,8 @@ static bool draw_display_list_gpu(
             s_dl_fallback_reason = 5u;
             return false;
         }
-        e->validated_frame = s_array_epoch;
+        e->validated_frame = immutable_bytecode ? s_immutable_array_epoch
+                                                : s_array_epoch;
         e->next = s_dl_cache[bucket];
         s_dl_cache[bucket] = e;
         ++s_dl_stats.builds;
@@ -3394,18 +3651,20 @@ static bool draw_display_list_gpu(
 
     {
         GxrVtxKey key;
-        static GxrVtxUniforms uniforms;
         GxrDraw* draw = &s_gxr_draw;
         const u64 fill_start = GX_PROF_NOW();
         const u8 cull = current_cull();
+        const u32 mtx_slots = e->has_mtxidx ? e->mtx_slots : 1u;
+        const u32 vtx_uid = fill_vertex_key_cached(
+            &key, e->has_mtxidx != 0, e->tex_palette);
+        VitaDirectPackCtx pack_ctx;
         bool ok = true;
-        s_fill_tex_palette = e->tex_palette;
-        (void) fill_vertex_key_uniforms(
-            &key, &uniforms, e->has_mtxidx != 0, NULL);
-        s_fill_tex_palette = NULL;
         draw->primitive = e->tri_count ? GXR_PRIM_TRIANGLES
             : e->line_count ? GXR_PRIM_LINES : GXR_PRIM_POINTS;
         fill_gxr_draw(draw);
+        pack_ctx.key = &key;
+        pack_ctx.point = NULL;
+        pack_ctx.mtx_slots = mtx_slots;
         s_prof_fill_us += GX_PROF_NOW() - fill_start;
         melee_vita_prof_add(VPZ_DRAW_SETUP, GX_PROF_NOW() - fill_start);
         {
@@ -3413,13 +3672,20 @@ static bool draw_display_list_gpu(
             if (e->tri_count) {
                 draw->primitive = GXR_PRIM_TRIANGLES;
                 draw->line_width = 1.0f;
-                ok = gxr_draw_gpu(draw, &key, &uniforms, e->vertices, e->indices, e->tri_count, cull) && ok;
+                ok = gxr_draw_gpu_direct(draw, &key, mtx_slots, s_frag_key_gen,
+                                         vtx_uid, pack_gx_vtx_uniforms,
+                                         &pack_ctx, NULL, e->vertices,
+                                         e->indices, e->tri_count, cull) && ok;
                 ++s_prof_draws;
             }
             if (e->line_count) {
                 draw->primitive = GXR_PRIM_LINES;
                 draw->line_width = (s_gx.line_width / 6.0f) * (544.0f / 480.0f);
-                ok = gxr_draw_gpu(draw, &key, &uniforms, e->vertices, e->indices + e->tri_count, e->line_count, GXR_CULL_NONE) && ok;
+                ok = gxr_draw_gpu_direct(draw, &key, mtx_slots, s_frag_key_gen,
+                                         vtx_uid, pack_gx_vtx_uniforms,
+                                         &pack_ctx, NULL, e->vertices,
+                                         e->indices + e->tri_count,
+                                         e->line_count, GXR_CULL_NONE) && ok;
                 ++s_prof_draws;
             }
             if (e->point_count) {
@@ -3428,6 +3694,7 @@ static bool draw_display_list_gpu(
                 if (point_gpu_state_supported(e, &key)) {
                     GxrPointParams point;
                     fill_gpu_point_params(&point);
+                    pack_ctx.point = &point;
                     draw->primitive = GXR_PRIM_TRIANGLES;
                     draw->line_width = 1.0f;
                     for (u32 i = 0; i < chunks; ++i) {
@@ -3441,10 +3708,11 @@ static bool draw_display_list_gpu(
                                 count, &expanded, &indices);
                         bool point_ok = false;
                         if (valid) {
-                            point_ok = gxr_draw_gpu_points(
-                                draw, &key, &uniforms, &point,
+                            point_ok = gxr_draw_gpu_direct(
+                                draw, &key, mtx_slots, s_frag_key_gen, vtx_uid,
+                                pack_gx_vtx_uniforms, &pack_ctx, &point,
                                 e->point_gpu_vertices + offset * 4u,
-                                e->point_gpu_indices, indices);
+                                e->point_gpu_indices, indices, GXR_CULL_NONE);
                         }
                         if (point_ok) {
                             s_prof_vertices += count;
@@ -3452,6 +3720,7 @@ static bool draw_display_list_gpu(
                         }
                         ok = point_ok && ok;
                     }
+                    pack_ctx.point = NULL;
                 } else {
                     /* Unsupported point states retain the accepted CPU quad
                      * path, including its bounded u16 chunks. */
@@ -3485,6 +3754,7 @@ static bool draw_display_list_gpu(
 void GXInvalidateDisplayList(const void* list)
 {
     if (list == NULL) return;
+    ++s_immutable_array_epoch;
     for (u32 bucket = 0; bucket < DL_CACHE_BUCKETS; ++bucket) {
         DlCacheEntry** link = &s_dl_cache[bucket];
         while (*link != NULL) {
@@ -4200,6 +4470,7 @@ void melee_vita_gx_begin_shadow(void* key, u32 width, u32 height)
     s_render_target.active = 1u;
     s_render_target.half_w = (f32) width * 0.5f;
     s_render_target.half_h = (f32) height * 0.5f;
+    ++s_frag_key_gen;
     melee_vita_gxm_begin_target(target, width, height, 0xffffffffu);
 }
 
@@ -4209,6 +4480,7 @@ void melee_vita_gx_end_shadow(void)
     s_render_target.active = 0u;
     s_render_target.half_w = 480.0f;
     s_render_target.half_h = 272.0f;
+    ++s_frag_key_gen;
     melee_vita_gxm_end_target();
 }
 
@@ -4393,10 +4665,32 @@ void GXLoadTexObj(GXTexObj* object, GXTexMapID id)
 {
     if ((unsigned) id < GX_MAX_TEXMAP) {
         if (object == NULL) {
+            if (s_gx.textures[id] != NULL) ++s_frag_key_gen;
             s_gx.textures[id] = NULL;
             return;
         }
-        s_gx.texture_copies[id] = *object;
+        if (s_gx.textures[id] == NULL) {
+            s_gx.texture_copies[id] = *object;
+            ++s_frag_key_gen;
+        } else if (memcmp(&s_gx.texture_copies[id], object, sizeof(*object)) != 0) {
+            const VitaTexObj* prev = const_tex_obj(&s_gx.texture_copies[id]);
+            const VitaTexObj* next = const_tex_obj(object);
+            const u32 prev_mirror =
+                (prev->wrap_s == GX_MIRROR ? 1u : 0u) |
+                (prev->wrap_t == GX_MIRROR ? 2u : 0u);
+            const u32 next_mirror =
+                (next->wrap_s == GX_MIRROR ? 1u : 0u) |
+                (next->wrap_t == GX_MIRROR ? 2u : 0u);
+            const bool prev_ok = prev->data != NULL && prev->width != 0u && prev->height != 0u;
+            const bool next_ok = next->data != NULL && next->width != 0u && next->height != 0u;
+            s_gx.texture_copies[id] = *object;
+            if (prev_mirror != next_mirror || prev_ok != next_ok ||
+                s_ind.count != 0u) {
+                ++s_frag_key_gen;
+            } else {
+                ++s_tex_gen;
+            }
+        }
         s_gx.texture_sources[id] = object;
         s_gx.textures[id] = &s_gx.texture_copies[id];
     }
@@ -4456,8 +4750,18 @@ void GXInitTlutObjData(GXTlutObj* object, const void* data)
 void GXLoadTlut(const GXTlutObj* object, u32 index)
 {
     if (index >= 20) return;
-    if (object == NULL) { s_gx.tluts[index] = NULL; return; }
-    s_gx.tlut_copies[index] = *object;
+    if (object == NULL) {
+        if (s_gx.tluts[index] != NULL) ++s_frag_key_gen;
+        s_gx.tluts[index] = NULL;
+        return;
+    }
+    if (s_gx.tluts[index] == NULL) {
+        s_gx.tlut_copies[index] = *object;
+        ++s_frag_key_gen;
+    } else if (memcmp(&s_gx.tlut_copies[index], object, sizeof(*object)) != 0) {
+        s_gx.tlut_copies[index] = *object;
+        ++s_tex_gen;
+    }
     s_gx.tluts[index] = &s_gx.tlut_copies[index];
 }
 
@@ -4560,7 +4864,13 @@ static void set_channel_color(GXColor* targets, f32 (*targets_f)[4], GXChannelID
 }
 void GXSetChanAmbColor(GXChannelID channel, GXColor color) { set_channel_color(s_gx.ambient_colors, s_gx.ambient_colors_f, channel, color); }
 void GXSetChanMatColor(GXChannelID channel, GXColor color) { set_channel_color(s_gx.material_colors, s_gx.material_colors_f, channel, color); }
-void GXSetNumChans(u8 count) { s_gx.channel_count = count; }
+void GXSetNumChans(u8 count)
+{
+    if (s_gx.channel_count != count) {
+        s_gx.channel_count = count;
+        ++s_vtx_key_gen;
+    }
+}
 void GXSetChanCtrl(GXChannelID channel, GXBool enabled, GXColorSrc ambient, GXColorSrc material,
                    u32 lights, GXDiffuseFn diffuse, GXAttnFn attenuation)
 {
@@ -4572,30 +4882,47 @@ void GXSetChanCtrl(GXChannelID channel, GXBool enabled, GXColorSrc ambient, GXCo
         (u8) effective_diffuse, (u8) attenuation
     };
     switch (channel) {
-    case GX_COLOR0: s_gx.channels[0] = control; break;
-    case GX_COLOR1: s_gx.channels[1] = control; break;
-    case GX_ALPHA0: s_gx.channels[2] = control; break;
-    case GX_ALPHA1: s_gx.channels[3] = control; break;
-    case GX_COLOR0A0: s_gx.channels[0] = control; s_gx.channels[2] = control; break;
-    case GX_COLOR1A1: s_gx.channels[1] = control; s_gx.channels[3] = control; break;
+    case GX_COLOR0: s_gx.channels[0] = control; ++s_vtx_key_gen; break;
+    case GX_COLOR1: s_gx.channels[1] = control; ++s_vtx_key_gen; break;
+    case GX_ALPHA0: s_gx.channels[2] = control; ++s_vtx_key_gen; break;
+    case GX_ALPHA1: s_gx.channels[3] = control; ++s_vtx_key_gen; break;
+    case GX_COLOR0A0: s_gx.channels[0] = control; s_gx.channels[2] = control; ++s_vtx_key_gen; break;
+    case GX_COLOR1A1: s_gx.channels[1] = control; s_gx.channels[3] = control; ++s_vtx_key_gen; break;
     default: break;
     }
 }
 
 void GXSetBlendMode(GXBlendMode mode, GXBlendFactor source, GXBlendFactor destination, GXLogicOp operation)
-{ s_gx.blend_mode = mode; s_gx.blend_source = source; s_gx.blend_destination = destination; s_gx.logic_operation = operation; }
-void GXSetColorUpdate(GXBool enabled) { s_gx.color_update = enabled; }
-void GXSetAlphaUpdate(GXBool enabled) { s_gx.alpha_update = enabled; }
+{
+    if (s_gx.blend_mode != mode || s_gx.blend_source != source ||
+        s_gx.blend_destination != destination || s_gx.logic_operation != operation) {
+        s_gx.blend_mode = mode; s_gx.blend_source = source;
+        s_gx.blend_destination = destination; s_gx.logic_operation = operation;
+        ++s_frag_key_gen;
+    }
+}
+void GXSetColorUpdate(GXBool enabled)
+{ if (s_gx.color_update != enabled) { s_gx.color_update = enabled; ++s_frag_key_gen; } }
+void GXSetAlphaUpdate(GXBool enabled)
+{ if (s_gx.alpha_update != enabled) { s_gx.alpha_update = enabled; ++s_frag_key_gen; } }
 void GXSetZMode(GXBool compare, GXCompare function, GXBool update)
-{ s_gx.depth_compare = compare; s_gx.depth_function = function; s_gx.depth_update = update; }
+{
+    if (s_gx.depth_compare != compare || s_gx.depth_function != function ||
+        s_gx.depth_update != update) {
+        s_gx.depth_compare = compare; s_gx.depth_function = function; s_gx.depth_update = update;
+        ++s_frag_key_gen;
+    }
+}
 void GXSetZCompLoc(GXBool before_texture)
-{ s_gx.z_comp_before_texture = before_texture; }
+{ if (s_gx.z_comp_before_texture != before_texture) { s_gx.z_comp_before_texture = before_texture; ++s_frag_key_gen; } }
 void GXSetDither(GXBool enabled) { (void) enabled; }
 void GXSetDstAlpha(GXBool enabled, u8 alpha) { (void) enabled; (void) alpha; }
 void GXSetFieldMode(GXBool field, GXBool half_aspect) { (void) field; (void) half_aspect; }
 void GXSetFog(GXFogType type, f32 start, f32 end, f32 near_z, f32 far_z, GXColor color)
 {
     const bool orthographic = ((u32) type & 8u) != 0u;
+    if (s_gx.fog_type != type) ++s_frag_key_gen;
+    ++s_frag_const_gen;
     s_gx.fog_type = type;
     s_gx.fog_color = color;
     gxcolor_to_float(color, s_gx.fog_color_f);
@@ -4627,6 +4954,7 @@ void GXSetFog(GXFogType type, f32 start, f32 end, f32 near_z, f32 far_z, GXColor
 void GXSetFogColor(GXColor color)
 {
     s_gx.fog_color = color;
+    ++s_frag_const_gen;
 }
 void GXSetFogRangeAdj(GXBool enabled, u16 center, GXFogAdjTable* table)
 { (void) enabled; (void) center; (void) table; }
@@ -4669,29 +4997,47 @@ void GXSetTevOp(GXTevStageID stage, GXTevMode mode)
 void GXSetTevColorIn(GXTevStageID s, GXTevColorArg a, GXTevColorArg b, GXTevColorArg c, GXTevColorArg d)
 {
     if ((unsigned) s < GX_MAX_TEVSTAGE) {
-        s_gx.tev_color_inputs[s][0] = a; s_gx.tev_color_inputs[s][1] = b;
-        s_gx.tev_color_inputs[s][2] = c; s_gx.tev_color_inputs[s][3] = d;
+        if (s_gx.tev_color_inputs[s][0] != a || s_gx.tev_color_inputs[s][1] != b ||
+            s_gx.tev_color_inputs[s][2] != c || s_gx.tev_color_inputs[s][3] != d) {
+            s_gx.tev_color_inputs[s][0] = a; s_gx.tev_color_inputs[s][1] = b;
+            s_gx.tev_color_inputs[s][2] = c; s_gx.tev_color_inputs[s][3] = d;
+            ++s_frag_key_gen;
+        }
     }
 }
 void GXSetTevAlphaIn(GXTevStageID s, GXTevAlphaArg a, GXTevAlphaArg b, GXTevAlphaArg c, GXTevAlphaArg d)
 {
     if ((unsigned) s < GX_MAX_TEVSTAGE) {
-        s_gx.tev_alpha_inputs[s][0] = a; s_gx.tev_alpha_inputs[s][1] = b;
-        s_gx.tev_alpha_inputs[s][2] = c; s_gx.tev_alpha_inputs[s][3] = d;
+        if (s_gx.tev_alpha_inputs[s][0] != a || s_gx.tev_alpha_inputs[s][1] != b ||
+            s_gx.tev_alpha_inputs[s][2] != c || s_gx.tev_alpha_inputs[s][3] != d) {
+            s_gx.tev_alpha_inputs[s][0] = a; s_gx.tev_alpha_inputs[s][1] = b;
+            s_gx.tev_alpha_inputs[s][2] = c; s_gx.tev_alpha_inputs[s][3] = d;
+            ++s_frag_key_gen;
+        }
     }
 }
 void GXSetTevColorOp(GXTevStageID s, GXTevOp op, GXTevBias b, GXTevScale scale, GXBool clamp, GXTevRegID out)
 {
     if ((unsigned) s < GX_MAX_TEVSTAGE) {
-        s_gx.tev_color_operations[s] = op; s_gx.tev_color_bias[s] = (u8) b;
-        s_gx.tev_color_scale[s] = (u8) scale; s_gx.tev_color_clamp[s] = clamp; s_gx.tev_color_out[s] = (u8) out;
+        if (s_gx.tev_color_operations[s] != op || s_gx.tev_color_bias[s] != (u8) b ||
+            s_gx.tev_color_scale[s] != (u8) scale || s_gx.tev_color_clamp[s] != clamp ||
+            s_gx.tev_color_out[s] != (u8) out) {
+            s_gx.tev_color_operations[s] = op; s_gx.tev_color_bias[s] = (u8) b;
+            s_gx.tev_color_scale[s] = (u8) scale; s_gx.tev_color_clamp[s] = clamp; s_gx.tev_color_out[s] = (u8) out;
+            ++s_frag_key_gen;
+        }
     }
 }
 void GXSetTevAlphaOp(GXTevStageID s, GXTevOp op, GXTevBias b, GXTevScale scale, GXBool clamp, GXTevRegID out)
 {
     if ((unsigned) s < GX_MAX_TEVSTAGE) {
-        s_gx.tev_alpha_operations[s] = op; s_gx.tev_alpha_bias[s] = (u8) b;
-        s_gx.tev_alpha_scale[s] = (u8) scale; s_gx.tev_alpha_clamp[s] = clamp; s_gx.tev_alpha_out[s] = (u8) out;
+        if (s_gx.tev_alpha_operations[s] != op || s_gx.tev_alpha_bias[s] != (u8) b ||
+            s_gx.tev_alpha_scale[s] != (u8) scale || s_gx.tev_alpha_clamp[s] != clamp ||
+            s_gx.tev_alpha_out[s] != (u8) out) {
+            s_gx.tev_alpha_operations[s] = op; s_gx.tev_alpha_bias[s] = (u8) b;
+            s_gx.tev_alpha_scale[s] = (u8) scale; s_gx.tev_alpha_clamp[s] = clamp; s_gx.tev_alpha_out[s] = (u8) out;
+            ++s_frag_key_gen;
+        }
     }
 }
 void GXSetTevColor(GXTevRegID id, GXColor color)
@@ -4700,6 +5046,7 @@ void GXSetTevColor(GXTevRegID id, GXColor color)
         s_gx.tev_registers[id] = color;
         s_gx.tev_registers_f[id][0] = color.r / 255.0f; s_gx.tev_registers_f[id][1] = color.g / 255.0f;
         s_gx.tev_registers_f[id][2] = color.b / 255.0f; s_gx.tev_registers_f[id][3] = color.a / 255.0f;
+        ++s_frag_const_gen;
     }
 }
 void GXSetTevColorS10(GXTevRegID id, GXColorS10 color)
@@ -4714,6 +5061,7 @@ void GXSetTevColorS10(GXTevRegID id, GXColorS10 color)
     if ((unsigned) id < GX_MAX_TEVREG) {
         s_gx.tev_registers_f[id][0] = color.r / 255.0f; s_gx.tev_registers_f[id][1] = color.g / 255.0f;
         s_gx.tev_registers_f[id][2] = color.b / 255.0f; s_gx.tev_registers_f[id][3] = color.a / 255.0f;
+        ++s_frag_const_gen;
     }
 }
 void GXSetTevKColor(GXTevKColorID id, GXColor color)
@@ -4721,42 +5069,78 @@ void GXSetTevKColor(GXTevKColorID id, GXColor color)
     if ((unsigned) id < GX_MAX_KCOLOR) {
         s_gx.tev_kcolors[id] = color;
         gxcolor_to_float(color, s_gx.tev_kcolors_f[id]);
+        ++s_frag_const_gen;
     }
 }
 void GXSetTevKColorSel(GXTevStageID stage, GXTevKColorSel selection)
-{ if ((unsigned) stage < GX_MAX_TEVSTAGE) s_gx.tev_kcolor_selection[stage] = selection; }
+{ if ((unsigned) stage < GX_MAX_TEVSTAGE && s_gx.tev_kcolor_selection[stage] != selection) { s_gx.tev_kcolor_selection[stage] = selection; ++s_frag_key_gen; } }
 void GXSetTevKAlphaSel(GXTevStageID stage, GXTevKAlphaSel selection)
-{ if ((unsigned) stage < GX_MAX_TEVSTAGE) s_gx.tev_kalpha_selection[stage] = selection; }
+{ if ((unsigned) stage < GX_MAX_TEVSTAGE && s_gx.tev_kalpha_selection[stage] != selection) { s_gx.tev_kalpha_selection[stage] = selection; ++s_frag_key_gen; } }
 void GXSetTevSwapMode(GXTevStageID stage, GXTevSwapSel raster, GXTevSwapSel texture)
-{ if ((unsigned) stage < GX_MAX_TEVSTAGE) { s_gx.tev_swap_ras[stage] = (u8) raster; s_gx.tev_swap_tex[stage] = (u8) texture; } }
+{
+    if ((unsigned) stage < GX_MAX_TEVSTAGE &&
+        (s_gx.tev_swap_ras[stage] != (u8) raster || s_gx.tev_swap_tex[stage] != (u8) texture)) {
+        s_gx.tev_swap_ras[stage] = (u8) raster; s_gx.tev_swap_tex[stage] = (u8) texture;
+        ++s_frag_key_gen;
+    }
+}
 void GXSetTevSwapModeTable(GXTevSwapSel table, GXTevColorChan r, GXTevColorChan g, GXTevColorChan b, GXTevColorChan a)
 {
     if ((unsigned) table < 4u) {
         s_gx.tev_swap_table[table][0] = (u8) r; s_gx.tev_swap_table[table][1] = (u8) g;
         s_gx.tev_swap_table[table][2] = (u8) b; s_gx.tev_swap_table[table][3] = (u8) a;
+        ++s_frag_key_gen;
     }
 }
 void GXSetTevClampMode(GXTevStageID stage, GXTevClampMode mode) { (void) stage; (void) mode; }
 void GXSetAlphaCompare(GXCompare c0, u8 r0, GXAlphaOp op, GXCompare c1, u8 r1)
-{ s_gx.alpha_comp[0] = (u8) c0; s_gx.alpha_ref[0] = r0; s_gx.alpha_op = (u8) op; s_gx.alpha_comp[1] = (u8) c1; s_gx.alpha_ref[1] = r1; }
+{
+    if (s_gx.alpha_comp[0] != (u8) c0 || s_gx.alpha_ref[0] != r0 ||
+        s_gx.alpha_op != (u8) op || s_gx.alpha_comp[1] != (u8) c1 ||
+        s_gx.alpha_ref[1] != r1) {
+        s_gx.alpha_comp[0] = (u8) c0; s_gx.alpha_ref[0] = r0; s_gx.alpha_op = (u8) op;
+        s_gx.alpha_comp[1] = (u8) c1; s_gx.alpha_ref[1] = r1;
+        ++s_frag_key_gen;
+    }
+}
 void GXSetZTexture(GXZTexOp operation, GXTexFmt format, u32 bias)
 {
-    s_gx.z_texture_operation = operation;
-    s_gx.z_texture_format = format;
-    s_gx.z_texture_bias = bias & 0x00ffffffu;
+    const u32 masked_bias = bias & 0x00ffffffu;
+    if (s_gx.z_texture_operation != operation || s_gx.z_texture_format != format ||
+        s_gx.z_texture_bias != masked_bias) {
+        s_gx.z_texture_operation = operation;
+        s_gx.z_texture_format = format;
+        s_gx.z_texture_bias = masked_bias;
+        ++s_frag_key_gen;
+    }
 }
 void GXSetTevOrder(GXTevStageID stage, GXTexCoordID coordinate, GXTexMapID map, GXChannelID color)
 {
     if ((unsigned) stage < GX_MAX_TEVSTAGE) {
-        s_gx.tev_coordinates[stage] = coordinate;
-        s_gx.tev_maps[stage] = map;
-        s_gx.tev_colors[stage] = color;
+        if (s_gx.tev_coordinates[stage] != coordinate ||
+            s_gx.tev_maps[stage] != map ||
+            s_gx.tev_colors[stage] != color) {
+            s_gx.tev_coordinates[stage] = coordinate;
+            s_gx.tev_maps[stage] = map;
+            s_gx.tev_colors[stage] = color;
+            ++s_frag_key_gen;
+        }
     }
 }
 void GXSetNumTevStages(u8 count)
-{ s_gx.tev_stage_count = count > GX_MAX_TEVSTAGE ? GX_MAX_TEVSTAGE : count; }
+{
+    const u8 clamped = count > GX_MAX_TEVSTAGE ? GX_MAX_TEVSTAGE : count;
+    if (s_gx.tev_stage_count != clamped) {
+        s_gx.tev_stage_count = clamped;
+        ++s_frag_key_gen;
+    }
+}
 
-void GXSetNumIndStages(u8 count) { s_ind.count = count > 4u ? 4u : count; }
+void GXSetNumIndStages(u8 count)
+{
+    const u8 clamped = count > 4u ? 4u : count;
+    if (s_ind.count != clamped) { s_ind.count = clamped; ++s_frag_key_gen; }
+}
 void GXSetIndTexMtx(GXIndTexMtxID matrix, const void* values, s8 exponent)
 {
     const f32 (*v)[3] = (const f32 (*)[3]) values;
@@ -4769,12 +5153,16 @@ void GXSetIndTexMtx(GXIndTexMtxID matrix, const void* values, s8 exponent)
     for (u32 r = 0; r < 2u; ++r)
         for (u32 k = 0; k < 3u; ++k)
             s_ind.mtx[slot][r][k] = v[r][k] * scale;
+    ++s_frag_key_gen;
 }
 void GXSetIndTexOrder(GXIndTexStageID stage, GXTexCoordID coordinate, GXTexMapID map)
 {
     if ((u32) stage >= 4u) return;
-    s_ind.coord[stage] = (u8) coordinate;
-    s_ind.map[stage] = (u8) map;
+    if (s_ind.coord[stage] != (u8) coordinate || s_ind.map[stage] != (u8) map) {
+        s_ind.coord[stage] = (u8) coordinate;
+        s_ind.map[stage] = (u8) map;
+        ++s_frag_key_gen;
+    }
 }
 void GXSetIndTexCoordScale(GXIndTexStageID stage, GXIndTexScale s, GXIndTexScale t)
 { (void) stage; (void) s; (void) t; }
@@ -4785,10 +5173,14 @@ void GXSetTevIndirect(GXTevStageID tev, GXIndTexStageID ind, GXIndTexFormat form
 {
     (void) wrap_s; (void) wrap_t; (void) add_previous; (void) lod; (void) alpha;
     if ((u32) tev >= GX_MAX_TEVSTAGE) return;
-    s_tev_ind[tev].stage = (u8) ind;
-    s_tev_ind[tev].format = (u8) format;
-    s_tev_ind[tev].bias = (u8) bias;
-    s_tev_ind[tev].matrix = (u8) matrix;
+    if (s_tev_ind[tev].stage != (u8) ind || s_tev_ind[tev].format != (u8) format ||
+        s_tev_ind[tev].bias != (u8) bias || s_tev_ind[tev].matrix != (u8) matrix) {
+        s_tev_ind[tev].stage = (u8) ind;
+        s_tev_ind[tev].format = (u8) format;
+        s_tev_ind[tev].bias = (u8) bias;
+        s_tev_ind[tev].matrix = (u8) matrix;
+        ++s_frag_key_gen;
+    }
 }
 void GXSetTevDirect(GXTevStageID stage)
 { GXSetTevIndirect(stage, GX_INDTEXSTAGE0, GX_ITF_8, GX_ITB_NONE, GX_ITM_OFF, GX_ITW_OFF, GX_ITW_OFF, GX_FALSE, GX_FALSE, GX_ITBA_OFF); }
