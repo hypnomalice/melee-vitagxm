@@ -2,6 +2,9 @@
 
 #include <assert.h>
 #include <math.h>
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
 
 void C_MTXIdentity(Mtx m) {
   assert(m && "MtxIdentity():  NULL Mtx 'm' ");
@@ -23,6 +26,14 @@ void C_MTXCopy(const Mtx src, Mtx dst) {
   assert(src && "MTXCopy():  NULL MtxPtr 'src' ");
   assert(dst && "MTXCopy():  NULL MtxPtr 'dst' ");
   if (src != dst) {
+#ifdef __ARM_NEON
+    float32x4_t r0 = vld1q_f32(src[0]);
+    float32x4_t r1 = vld1q_f32(src[1]);
+    float32x4_t r2 = vld1q_f32(src[2]);
+    vst1q_f32(dst[0], r0);
+    vst1q_f32(dst[1], r1);
+    vst1q_f32(dst[2], r2);
+#else
     dst[0][0] = src[0][0];
     dst[0][1] = src[0][1];
     dst[0][2] = src[0][2];
@@ -35,16 +46,44 @@ void C_MTXCopy(const Mtx src, Mtx dst) {
     dst[2][1] = src[2][1];
     dst[2][2] = src[2][2];
     dst[2][3] = src[2][3];
+#endif
   }
 }
 
 void C_MTXConcat(const Mtx a, const Mtx b, Mtx ab) {
-  Mtx mTmp;
-  MtxPtr m;
-
   assert(a && "MTXConcat():  NULL MtxPtr 'a'  ");
   assert(b && "MTXConcat():  NULL MtxPtr 'b'  ");
   assert(ab && "MTXConcat():  NULL MtxPtr 'ab' ");
+
+#ifdef __ARM_NEON
+  float32x4_t b0 = vld1q_f32(b[0]);
+  float32x4_t b1 = vld1q_f32(b[1]);
+  float32x4_t b2 = vld1q_f32(b[2]);
+  float32x4_t a0 = vld1q_f32(a[0]);
+  float32x4_t a1 = vld1q_f32(a[1]);
+  float32x4_t a2 = vld1q_f32(a[2]);
+
+  float32x4_t r0 = vmulq_lane_f32(b0, vget_low_f32(a0), 0);
+  r0 = vmlaq_lane_f32(r0, b1, vget_low_f32(a0), 1);
+  r0 = vmlaq_lane_f32(r0, b2, vget_high_f32(a0), 0);
+  r0 = vsetq_lane_f32(vgetq_lane_f32(r0, 3) + vgetq_lane_f32(a0, 3), r0, 3);
+
+  float32x4_t r1 = vmulq_lane_f32(b0, vget_low_f32(a1), 0);
+  r1 = vmlaq_lane_f32(r1, b1, vget_low_f32(a1), 1);
+  r1 = vmlaq_lane_f32(r1, b2, vget_high_f32(a1), 0);
+  r1 = vsetq_lane_f32(vgetq_lane_f32(r1, 3) + vgetq_lane_f32(a1, 3), r1, 3);
+
+  float32x4_t r2 = vmulq_lane_f32(b0, vget_low_f32(a2), 0);
+  r2 = vmlaq_lane_f32(r2, b1, vget_low_f32(a2), 1);
+  r2 = vmlaq_lane_f32(r2, b2, vget_high_f32(a2), 0);
+  r2 = vsetq_lane_f32(vgetq_lane_f32(r2, 3) + vgetq_lane_f32(a2, 3), r2, 3);
+
+  vst1q_f32(ab[0], r0);
+  vst1q_f32(ab[1], r1);
+  vst1q_f32(ab[2], r2);
+#else
+  Mtx mTmp;
+  MtxPtr m;
 
   if (ab == a || ab == b) {
     m = mTmp;
@@ -70,6 +109,7 @@ void C_MTXConcat(const Mtx a, const Mtx b, Mtx ab) {
   if (m == mTmp) {
     C_MTXCopy(mTmp, ab);
   }
+#endif
 }
 
 void C_MTXConcatArray(const Mtx a, const Mtx* srcBase, Mtx* dstBase, u32 count) {

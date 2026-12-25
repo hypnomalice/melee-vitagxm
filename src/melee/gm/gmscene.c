@@ -191,13 +191,33 @@ void gm_801A4B88(struct GameSceneInfo* info)
 {
     gm_804D6720 = info;
 #ifdef TARGET_PC
+#ifdef TARGET_VITA
+    /* Enable native unstretched 16:9 widescreen across gameplay, menus, CSS,
+     * SSS, results, trophies and 3D cutscenes.  Keep pre-rendered 4:3 FMV
+     * movies and progressive-scan prompt pillarboxed at 73:60 so video never
+     * stretches. */
+    pc_widescreen_set_scene(info &&
+        info->scene_kind != GS_MOVIE_OPENING &&
+        info->scene_kind != GS_MOVIE_END &&
+        info->scene_kind != GS_MOVIE_HOWTO &&
+        info->scene_kind != GS_MOVIE_OMAKE15 &&
+        info->scene_kind != GS_PROG_SCAN);
+#else
     /* Every mode fights in a VS scene: Classic, Adventure, All-Star, Event,
      * Stadium and Special Smash all arrive here with GS_VS. Menus, results and
      * cutscenes keep the original aspect. */
     pc_widescreen_set_scene(info && (info->scene_kind == GS_VS ||
         info->scene_kind == GS_SUDDEN_DEATH || info->scene_kind == GS_TRAINING));
 #endif
+#endif
 }
+
+#ifdef TARGET_VITA
+u8 melee_vita_current_scene_kind(void)
+{
+    return gm_804D6720 != NULL ? gm_804D6720->scene_kind : 0xFFu;
+}
+#endif
 
 /// @brief returns a pointer to the current scenes enter data
 void* gm_GetCurrentSceneEnterData(void)

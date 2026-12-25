@@ -203,6 +203,7 @@ typedef struct VitaGXState {
     u32 z_texture_bias;
     GXFogType fog_type;
     GXColor fog_color;
+    f32 fog_color_f[4];
     f32 fog_a;
     f32 fog_b;
     f32 fog_c;
@@ -225,6 +226,10 @@ typedef struct VitaGXState {
     VitaChanCtrl channels[4]; /* GX_COLOR0, GX_COLOR1, GX_ALPHA0, GX_ALPHA1 */
     u8 channel_count;
     f32 tev_registers_f[GX_MAX_TEVREG][4];
+    f32 tev_kcolors_f[GX_MAX_KCOLOR][4];
+    f32 material_colors_f[2][4];
+    f32 ambient_colors_f[2][4];
+    f32 light_colors_f[8][4];
     GXTevKColorSel tev_kcolor_selection[GX_MAX_TEVSTAGE];
     GXTevKAlphaSel tev_kalpha_selection[GX_MAX_TEVSTAGE];
     GXColor tev_registers[GX_MAX_TEVREG];
@@ -256,13 +261,16 @@ static u64 s_vpz_us[VPZ_COUNT];
 static u32 s_vpz_calls[VPZ_COUNT];
 
 
-/* Timing for the per-draw stats above.  A kernel timer read costs ~0.7 us
- * on Vita and the draw path took ~11 of them per display list, so outside
- * live-profiler builds they read as 0. */
+/* Timing for the per-draw stats above.  In release builds we sample 1 out of
+ * every 16 frames (<0.08 ms/frame amortized) so perf.log still captures exact
+ * dl_hash / draw_setup / gpu_submit / hsd_other breakdowns without adding
+ * per-frame kernel timer overhead. */
 #ifdef MELEE_VITA_PROFILER
 #define GX_PROF_NOW() sceKernelGetProcessTimeWide()
+#define GX_PROF_SAMPLE_SCALE 1.0
 #else
-#define GX_PROF_NOW() ((u64) 0)
+#define GX_PROF_NOW() (((s_gx.copied_frames & 15u) == 0u) ? sceKernelGetProcessTimeWide() : (u64) 0)
+#define GX_PROF_SAMPLE_SCALE 16.0
 #endif
 
 void melee_vita_prof_add(int zone, u64 us)
@@ -1064,9 +1072,12 @@ static void fill_gxr_draw(GxrDraw* draw)
     u32 i;
     bool ztex_active;
     bool indirect_done = false;
-    memset(&draw->key, 0, sizeof(draw->key));
-    draw->key.stage_count = s_gx.tev_stage_count == 0 ? 1u :
+    const u8 stage_count = s_gx.tev_stage_count == 0 ? 1u :
         (u8) (s_gx.tev_stage_count > GXR_MAX_STAGES ? GXR_MAX_STAGES : s_gx.tev_stage_count);
+    /* Zero the entire GxrShaderKey (including unused tail stages) so
+     * find_program()'s full-struct fnv1a hash matches app0:/shadercache/warm5.bin. */
+    memset(&draw->key, 0, sizeof(draw->key));
+    draw->key.stage_count = stage_count;
     draw->key.alpha_comp[0] = s_gx.alpha_comp[0];
     draw->key.alpha_comp[1] = s_gx.alpha_comp[1];
     draw->key.alpha_ref[0] = s_gx.alpha_ref[0];
@@ -1078,7 +1089,7 @@ static void fill_gxr_draw(GxrDraw* draw)
             ? 0u
             : (u8) (4u | (((u32) s_gx.fog_type & 0x0fu) << 4));
     draw->z_tex_bias = 0;
-    gxcolor_to_float(s_gx.fog_color, draw->fog_color);
+    memcpy(draw->fog_color, s_gx.fog_color_f, sizeof(draw->fog_color));
     draw->fog_params[0] = s_gx.fog_a;
     draw->fog_params[1] = s_gx.fog_b;
     draw->fog_params[2] = s_gx.fog_c;
@@ -1199,7 +1210,7 @@ static void fill_gxr_draw(GxrDraw* draw)
         draw->depth_write = 0;
     }
     memcpy(draw->registers, s_gx.tev_registers_f, sizeof(draw->registers));
-    for (i = 0; i < 4u; ++i) gxcolor_to_float(s_gx.tev_kcolors[i], draw->konst[i]);
+    memcpy(draw->konst, s_gx.tev_kcolors_f, sizeof(draw->konst));
 #ifdef MELEE_VITA_RENDER_TRACE
     {
         static u32 signatures[4096];
@@ -1713,6 +1724,10 @@ GXFifoObj* GXInit(void* base, u32 size)
     s_gx.material_colors[1] = (GXColor) { 255, 255, 255, 255 };
     s_gx.ambient_colors[0] = s_gx.material_colors[0];
     s_gx.ambient_colors[1] = s_gx.material_colors[1];
+    for (u32 i = 0; i < 2u; ++i) {
+        gxcolor_to_float(s_gx.material_colors[i], s_gx.material_colors_f[i]);
+        gxcolor_to_float(s_gx.ambient_colors[i], s_gx.ambient_colors_f[i]);
+    }
     s_gx.color_update = GX_TRUE;
     s_gx.alpha_update = GX_TRUE;
     {
@@ -1987,15 +2002,18 @@ void GXProject(f32 x, f32 y, f32 z, const f32 m[3][4], const f32* p,
 }
 
 static u32 s_vtx_state_gen = 1;
+static u32 s_vtx_fmt_gen = 1;
+static u32 s_dl_fmt_gen, s_dl_fmt_hash;
+static u32 s_dl_array_mask;
 static u32 s_array_epoch = 1;
 static void forget_array_hash(const void* data);
 
-void GXClearVtxDesc(void) { memset(s_gx.descriptors, 0, sizeof(s_gx.descriptors)); ++s_vtx_state_gen; }
+void GXClearVtxDesc(void) { memset(s_gx.descriptors, 0, sizeof(s_gx.descriptors)); ++s_vtx_fmt_gen; ++s_vtx_state_gen; }
 
 void GXSetVtxDesc(GXAttr attr, GXAttrType type)
 {
     attr = canonical_vertex_attr(attr);
-    if (valid_attr(attr) && s_gx.descriptors[attr] != type) { s_gx.descriptors[attr] = type; ++s_vtx_state_gen; }
+    if (valid_attr(attr) && s_gx.descriptors[attr] != type) { s_gx.descriptors[attr] = type; ++s_vtx_fmt_gen; ++s_vtx_state_gen; }
 }
 
 void GXSetVtxDescv(GXVtxDescList* list)
@@ -2031,7 +2049,7 @@ void GXSetVtxAttrFmt(GXVtxFmt format, GXAttr attr, GXCompCnt count,
     attr = canonical_vertex_attr(attr);
     if (valid_format(format) && valid_attr(attr)) {
         VitaVtxFormat* out = &s_gx.formats[format][attr];
-        if (out->count != count || out->type != type || out->fraction != fraction) ++s_vtx_state_gen;
+        if (out->count != count || out->type != type || out->fraction != fraction) { ++s_vtx_fmt_gen; ++s_vtx_state_gen; }
         out->count = count;
         out->type = type;
         out->fraction = fraction;
@@ -2270,32 +2288,54 @@ static u32 hash_bytes(const u8* p, u32 n, u32 h)
 static u32 current_state_hash(void)
 {
     if (s_dl_state_gen != s_vtx_state_gen) {
-        u32 h = 0x811c9dc5u;
-        for (u32 attr = 0; attr < GX_VA_MAX_ATTR; ++attr) {
-            const u32 d = (u32) s_gx.descriptors[attr];
-            h = hash_bytes((const u8*) &d, sizeof(d), h);
-            if (d == GX_NONE) continue;
-            for (u32 f = 0; f < GX_MAX_VTXFMT; ++f)
-                h = hash_bytes((const u8*) &s_gx.formats[f][attr], sizeof(VitaVtxFormat), h);
-            if (d != GX_DIRECT)
-                h = hash_bytes((const u8*) &s_gx.arrays[attr], sizeof(VitaArrayState), h);
+        if (s_dl_fmt_gen != s_vtx_fmt_gen) {
+            u32 h = 0x811c9dc5u;
+            u32 amask = 0u;
+            for (u32 attr = 0; attr < GX_VA_MAX_ATTR; ++attr) {
+                const u32 d = (u32) s_gx.descriptors[attr];
+                h = (h ^ d) * 0x9e3779b1u;
+                h ^= h >> 15;
+                if (d == GX_NONE) continue;
+                for (u32 f = 0; f < GX_MAX_VTXFMT; ++f)
+                    h = hash_bytes((const u8*) &s_gx.formats[f][attr],
+                                   sizeof(VitaVtxFormat), h);
+                if (d != GX_DIRECT) amask |= 1u << attr;
+            }
+            s_dl_fmt_hash = h;
+            s_dl_array_mask = amask;
+            s_dl_fmt_gen = s_vtx_fmt_gen;
         }
-        s_dl_state_hash = h;
+        {
+            u32 h = s_dl_fmt_hash;
+            u32 m = s_dl_array_mask;
+            while (m != 0u) {
+                const u32 attr = (u32) __builtin_ctz(m);
+                m &= m - 1u;
+                h = hash_bytes((const u8*) &s_gx.arrays[attr],
+                               sizeof(VitaArrayState), h);
+            }
+            s_dl_state_hash = h;
+        }
         s_dl_state_gen = s_vtx_state_gen;
     }
     return s_dl_state_hash;
 }
 
 /* Vertex arrays are validated with a sparse content sample: skinning and
- * shape animation rewrite whole buffers, so 48 spread-out 8-byte windows catch
- * real changes without hashing every byte every frame. */
+ * shape animation rewrite whole buffers, so 12 spread-out 4-byte words catch
+ * real changes with 4x fewer L2 cache misses per frame. */
 static u32 sample_hash(const u8* data, u32 length)
 {
-    if (length <= 512u) return hash_bytes(data, length, 0x2545f491u ^ length);
+    if (length <= 48u) return hash_bytes(data, length, 0x2545f491u ^ length);
     {
         u32 h = 0x2545f491u ^ length;
-        const u32 step = (length - 8u) / 47u;
-        for (u32 i = 0; i < 48u; ++i) h = hash_bytes(data + i * step, 8u, h);
+        const u32 step = (length - 4u) / 11u;
+        for (u32 i = 0; i < 12u; ++i) {
+            u32 w;
+            memcpy(&w, data + i * step, 4);
+            h = (h ^ w) * 0x9e3779b1u;
+            h ^= h >> 15;
+        }
         return h;
     }
 }
@@ -2953,10 +2993,8 @@ static int fill_vertex_key_uniforms(
         }
     }
     if (has_mtxidx) {
-        for (u32 m = 0; m < 10u; ++m) {
-            copy_rows(u->pos + m * 3u, (const f32 (*)[4]) s_gx.position_matrices[m], 3u);
-            copy_rows(u->nrm + m * 3u, (const f32 (*)[4]) s_gx.normal_matrices[m], 3u);
-        }
+        memcpy(u->pos, s_gx.position_matrices, 10u * 12u * sizeof(f32));
+        memcpy(u->nrm, s_gx.normal_matrices, 10u * 12u * sizeof(f32));
     } else {
         /* Only the current matrix is used: it goes in slot 0. */
         const unsigned cur = matrix_slot(s_gx.current_matrix);
@@ -3038,16 +3076,14 @@ static int fill_vertex_key_uniforms(
     for (u32 l = 0; l < light_top; ++l) {
         const VitaLightObj* o = &s_gx.lights[l];
         f32 (*row)[4] = u->light + l * 5u;
-        gxcolor_to_float(o->color, row[0]);
+        memcpy(row[0], s_gx.light_colors_f[l], 4u * sizeof(f32));
         row[1][0] = o->px; row[1][1] = o->py; row[1][2] = o->pz; row[1][3] = 1.0f;
         row[2][0] = o->nx; row[2][1] = o->ny; row[2][2] = o->nz; row[2][3] = 0.0f;
         row[3][0] = o->a0; row[3][1] = o->a1; row[3][2] = o->a2; row[3][3] = 0.0f;
         row[4][0] = o->k0; row[4][1] = o->k1; row[4][2] = o->k2; row[4][3] = 0.0f;
     }
-    for (u32 i = 0; i < 2u; ++i) {
-        gxcolor_to_float(s_gx.material_colors[i], u->mat[i]);
-        gxcolor_to_float(s_gx.ambient_colors[i], u->amb[i]);
-    }
+    memcpy(u->mat, s_gx.material_colors_f, sizeof(u->mat));
+    memcpy(u->amb, s_gx.ambient_colors_f, sizeof(u->amb));
     return bump_result;
 }
 
@@ -3972,6 +4008,67 @@ void GXCopyDisp(void* destination, GXBool clear)
             extern u32 g_melee_vita_vi_calls;
             extern u64 g_melee_vita_update_us, g_melee_vita_render_us;
             extern u32 g_melee_vita_update_ticks;
+#ifdef MELEE_VITA_PERF_LOG
+            extern u32 melee_vita_audio_underrun_count(void);
+            extern u8 melee_vita_current_scene_kind(void);
+            extern int melee_vita_widescreen_active(void);
+            {
+                static char perf_buf[16384];
+                static size_t perf_len;
+                static int perf_opened;
+                static u8 last_sc = 0xFFu;
+                const u8 sc = melee_vita_current_scene_kind();
+                const double dfps = sum_us > 0 ? 120.0 * 1000000.0 / sum_us : 0.0;
+                const double gfps = sum_us > 0 ? g_melee_vita_update_ticks * 1000000.0 / sum_us : 0.0;
+                const double dlh = s_vpz_us[VPZ_DL_HASH] * GX_PROF_SAMPLE_SCALE / 120.0 / 1000.0;
+                const double dlb = s_vpz_us[VPZ_DL_BUILD] * GX_PROF_SAMPLE_SCALE / 120.0 / 1000.0;
+                const double dsu = s_vpz_us[VPZ_DRAW_SETUP] * GX_PROF_SAMPLE_SCALE / 120.0 / 1000.0;
+                const double gsb = s_vpz_us[VPZ_GPU_SUBMIT] * GX_PROF_SAMPLE_SCALE / 120.0 / 1000.0;
+                const double gobj_ms = s_vpz_us[VPZ_GOBJ_RENDER] / 120.0 / 1000.0;
+                const double hsd_ms = gobj_ms - (dlh + dlb + dsu + gsb);
+                if (perf_len + 360u < sizeof(perf_buf)) {
+                    extern void melee_vita_skin_take_stats(u32*, u32*, u32*) __attribute__((weak));
+                    u32 sk_h = 0, sk_m = 0, sk_f = 0;
+                    if (melee_vita_skin_take_stats != NULL)
+                        melee_vita_skin_take_stats(&sk_h, &sk_m, &sk_f);
+                    int w = snprintf(perf_buf + perf_len, sizeof(perf_buf) - perf_len,
+                        "f=%u sc=%u ws=%d fps=%.1f gfps=%.1f ticks=%.2f "
+                        "avg=%.1f max=%.1f upd=%.1f ren=%.1f gobj=%.1f "
+                        "(hsd=%.1f dlh=%.1f dsu=%.1f gsb=%.1f) "
+                        "pres=%.1f rtw=%.1f rte=%.1f vi=%.1f aud=%.1f ur=%u draws=%u sk=%u/%u/%u dlfb=%u\n",
+                        s_gx.copied_frames, (unsigned) sc,
+                        melee_vita_widescreen_active(),
+                        dfps, gfps, g_melee_vita_update_ticks / 120.0,
+                        sum_us / 120.0 / 1000.0, max_us / 1000.0,
+                        g_melee_vita_update_us / 120.0 / 1000.0,
+                        g_melee_vita_render_us / 120.0 / 1000.0,
+                        gobj_ms, hsd_ms, dlh, dsu, gsb,
+                        s_vpz_us[VPZ_PRESENT] / 120.0 / 1000.0,
+                        s_vpz_us[VPZ_SWAP] / 120.0 / 1000.0,
+                        s_vpz_us[VPZ_RT_EXEC] / 120.0 / 1000.0,
+                        g_melee_vita_vi_wait_us / 120.0 / 1000.0,
+                        s_vpz_us[VPZ_AUDIO_MIX] / 120.0 / 1000.0,
+                        melee_vita_audio_underrun_count(),
+                        s_prof_draws / 120u,
+                        sk_h / 120u, sk_m / 120u, sk_f / 120u,
+                        s_dl_stats.fallbacks);
+                    if (w > 0) perf_len += (size_t) w;
+                }
+                /* Flush buffered telemetry only on scene change or every ~5 lines
+                 * so ux0 flash writes never spike mid-match frame times. */
+                if ((last_sc != 0xFFu && sc != last_sc) || perf_len >= 1000u) {
+                    FILE* pf = fopen("ux0:data/melee/perf.log",
+                                     perf_opened ? "ab" : "wb");
+                    if (pf != NULL) {
+                        fwrite(perf_buf, 1u, perf_len, pf);
+                        fclose(pf);
+                        perf_opened = 1;
+                    }
+                    perf_len = 0;
+                }
+                last_sc = sc;
+            }
+#endif
             melee_vita_log_info("[PERF] display_fps=%.1f game_fps=%.1f (60 = full speed) update=%.1fms render=%.1fms ticks/frame=%.2f", sum_us > 0 ? 120.0 * 1000000.0 / sum_us : 0.0, sum_us > 0 ? g_melee_vita_update_ticks * 1000000.0 / sum_us : 0.0, g_melee_vita_update_us / 120.0 / 1000.0, g_melee_vita_render_us / 120.0 / 1000.0, g_melee_vita_update_ticks / 120.0);
             g_melee_vita_update_us = g_melee_vita_render_us = 0;
             g_melee_vita_update_ticks = 0;
@@ -4427,9 +4524,10 @@ void GXLoadLightObjImm(GXLightObj* object, GXLightID id)
     unsigned mask = (unsigned) id;
     while (slot < 7 && (mask & 1u) == 0u) { mask >>= 1; ++slot; }
     s_gx.lights[slot] = *light_obj(object);
+    gxcolor_to_float(s_gx.lights[slot].color, s_gx.light_colors_f[slot]);
 }
 
-static void set_channel_color(GXColor* targets, GXChannelID channel, GXColor color)
+static void set_channel_color(GXColor* targets, f32 (*targets_f)[4], GXChannelID channel, GXColor color)
 {
     const u32 index = (channel == GX_COLOR1 || channel == GX_ALPHA1 || channel == GX_COLOR1A1) ? 1u : 0u;
     if (channel == GX_COLOR0 || channel == GX_COLOR1) {
@@ -4439,9 +4537,10 @@ static void set_channel_color(GXColor* targets, GXChannelID channel, GXColor col
     } else {
         targets[index] = color;
     }
+    gxcolor_to_float(targets[index], targets_f[index]);
 }
-void GXSetChanAmbColor(GXChannelID channel, GXColor color) { set_channel_color(s_gx.ambient_colors, channel, color); }
-void GXSetChanMatColor(GXChannelID channel, GXColor color) { set_channel_color(s_gx.material_colors, channel, color); }
+void GXSetChanAmbColor(GXChannelID channel, GXColor color) { set_channel_color(s_gx.ambient_colors, s_gx.ambient_colors_f, channel, color); }
+void GXSetChanMatColor(GXChannelID channel, GXColor color) { set_channel_color(s_gx.material_colors, s_gx.material_colors_f, channel, color); }
 void GXSetNumChans(u8 count) { s_gx.channel_count = count; }
 void GXSetChanCtrl(GXChannelID channel, GXBool enabled, GXColorSrc ambient, GXColorSrc material,
                    u32 lights, GXDiffuseFn diffuse, GXAttnFn attenuation)
@@ -4480,6 +4579,7 @@ void GXSetFog(GXFogType type, f32 start, f32 end, f32 near_z, f32 far_z, GXColor
     const bool orthographic = ((u32) type & 8u) != 0u;
     s_gx.fog_type = type;
     s_gx.fog_color = color;
+    gxcolor_to_float(color, s_gx.fog_color_f);
     if (far_z == near_z || end == start) {
         s_gx.fog_a = 0.0f;
         s_gx.fog_b = orthographic ? 0.0f : 0.5f;
@@ -4598,7 +4698,12 @@ void GXSetTevColorS10(GXTevRegID id, GXColorS10 color)
     }
 }
 void GXSetTevKColor(GXTevKColorID id, GXColor color)
-{ if ((unsigned) id < GX_MAX_KCOLOR) s_gx.tev_kcolors[id] = color; }
+{
+    if ((unsigned) id < GX_MAX_KCOLOR) {
+        s_gx.tev_kcolors[id] = color;
+        gxcolor_to_float(color, s_gx.tev_kcolors_f[id]);
+    }
+}
 void GXSetTevKColorSel(GXTevStageID stage, GXTevKColorSel selection)
 { if ((unsigned) stage < GX_MAX_TEVSTAGE) s_gx.tev_kcolor_selection[stage] = selection; }
 void GXSetTevKAlphaSel(GXTevStageID stage, GXTevKAlphaSel selection)

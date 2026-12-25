@@ -1523,6 +1523,8 @@ static GxrProgram* lookup_program(const GxrShaderKey* key)
     u32 length;
     melee_vita_normalize_alpha_shader_refs(normalized.alpha_ref);
     length = shader_key_used_length(&normalized);
+    if (length < sizeof(normalized))
+        memset((u8*) &normalized + length, 0, sizeof(normalized) - length);
     if (s_last_program != NULL &&
         memcmp(&s_last_key, &normalized, length) == 0) {
         return s_last_program;
@@ -2789,8 +2791,11 @@ static u32 pack_draw(GxrPackedDraw* header, u8* out, const GxrDraw* draw)
 static const u8* unpack_draw(GxrDraw* draw, const GxrPackedDraw* header,
                              const u8* in)
 {
-    memset(draw, 0, sizeof(*draw));
+    memset(draw->texture_valid, 0, sizeof(draw->texture_valid));
     memcpy(&draw->key, in, header->key_length);
+    if (header->key_length < sizeof(draw->key))
+        memset((u8*) &draw->key + header->key_length, 0,
+               sizeof(draw->key) - header->key_length);
     in += (header->key_length + 3u) & ~3u;
     memcpy((u8*) draw + GXR_DRAW_FIXED_OFFSET, header->fixed,
            GXR_DRAW_FIXED_SIZE);

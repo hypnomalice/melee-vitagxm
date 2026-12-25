@@ -45,6 +45,7 @@ typedef struct SkinJob {
     int state;
     int count;
     int has_view;
+    int has_world_nrm;
     Mtx view;
     Mtx w[SKIN_MAX_MTX];
     Mtx pos[SKIN_MAX_MTX];
@@ -86,7 +87,17 @@ static volatile int s_busy;
 static volatile int s_abort;
 
 static u32 s_stat_hits, s_stat_main, s_stat_fallback;
+static u32 s_acc_hits, s_acc_main, s_acc_fallback;
 static u64 s_stat_wait_us;
+static int s_static_camera;
+
+void melee_vita_skin_take_stats(u32* hits, u32* main_c, u32* fallback)
+{
+    if (hits != NULL) *hits = s_acc_hits;
+    if (main_c != NULL) *main_c = s_acc_main;
+    if (fallback != NULL) *fallback = s_acc_fallback;
+    s_acc_hits = s_acc_main = s_acc_fallback = 0;
+}
 
 static inline u32 skin_hash(const void* a, const void* b)
 {
@@ -165,6 +176,16 @@ static int skin_thread(SceSize args, void* argp)
                     MTXConcat(job->view, job->w[m], job->pos[m]);
                     HSD_MtxInverseTranspose(job->pos[m], job->nrm[m]);
                 }
+                job->has_world_nrm = 0;
+            } else {
+                /* Moving camera (matches): precompute world-space inverse
+                 * transpose on core 1 so core 0 only multiplies by the rigid
+                 * camera rotation instead of inverting 3x3 matrices per bone. */
+                int m;
+                for (m = 0; m < job->count; m++) {
+                    HSD_MtxInverseTranspose(job->w[m], job->nrm[m]);
+                }
+                job->has_world_nrm = 1;
             }
             __atomic_store_n(&job->state, SKIN_DONE, __ATOMIC_RELEASE);
         }
@@ -193,10 +214,12 @@ static int skin_ensure_thread(void)
     }
     s_sema = sceKernelCreateSema("melee skin", 0, 0, 1, NULL);
     if (s_sema >= 0) {
-        /* Below the audio output thread (0x10000100 - 20), core 2 only. */
+        /* Run on core 1 (just below melee_render at 0x10000100) so fighter
+         * skinning executes in parallel with gxs_worker on core 2 instead of
+         * being preempted by gxs_worker/audio on core 2 while core 1 idles. */
         s_thread = sceKernelCreateThread("melee skin", skin_thread,
-                                         0x10000100 - 10, 0x4000, 0,
-                                         SCE_KERNEL_CPU_MASK_USER_2, NULL);
+                                         0x10000100 + 5, 0x4000, 0,
+                                         SCE_KERNEL_CPU_MASK_USER_1, NULL);
         if (s_thread >= 0 && sceKernelStartThread(s_thread, 0, NULL) < 0) {
             sceKernelDeleteThread(s_thread);
             s_thread = -1;
@@ -275,8 +298,9 @@ static void skin_add_jobj(HSD_JObj* jobj)
             job->owner = jobj;
             job->count = 0;
             job->state = SKIN_PENDING;
+            job->has_world_nrm = 0;
             {
-                const SkinView* v = skin_view_find(pobj, jobj, 0);
+                const SkinView* v = s_static_camera ? skin_view_find(pobj, jobj, 0) : NULL;
                 job->has_view = v != NULL && s_epoch - v->epoch <= 2u;
                 if (job->has_view) {
                     MTXCopy((MtxPtr) v->view, job->view);
@@ -337,6 +361,16 @@ void melee_vita_skin_end_frame(void)
 {
     skin_wait_idle();
     s_frame_valid = 0;
+    {
+        const u32 total = s_stat_hits + s_stat_main;
+        /* Only enable static-camera view prediction when the camera actually
+         * stayed still; during moving gameplay cameras, predict world_nrm
+         * instead so core 1 doesn't discard 100% of its view-space work. */
+        s_static_camera = (total > 0 && s_stat_view_hits * 2u >= total) ? 1 : 0;
+        s_acc_hits += s_stat_hits;
+        s_acc_main += s_stat_main;
+        s_acc_fallback += s_stat_fallback;
+    }
     if (melee_vita_profiler_record_duration != NULL) {
         melee_vita_profiler_record_duration(SKIN_ZONE_HITS, s_stat_hits);
         melee_vita_profiler_record_duration(SKIN_ZONE_MAIN, s_stat_main);
@@ -359,13 +393,6 @@ static void skin_invalidate_frame(void)
     s_frame_valid = 0;
 }
 
-static void skin_remember_view(HSD_PObj* pobj, HSD_JObj* owner, MtxPtr vmtx)
-{
-    SkinView* v = skin_view_find(pobj, owner, 1);
-    v->epoch = s_epoch;
-    MTXCopy(vmtx, v->view);
-}
-
 int melee_vita_skin_lookup(HSD_PObj* pobj, HSD_JObj* owner, MtxPtr vmtx,
                            MeleeVitaSkinResult* out, Mtx* scratch)
 {
@@ -376,6 +403,7 @@ int melee_vita_skin_lookup(HSD_PObj* pobj, HSD_JObj* owner, MtxPtr vmtx,
 
     out->pos = NULL;
     out->nrm = NULL;
+    out->world_nrm = NULL;
     if (!s_frame_valid) {
         return 0;
     }
@@ -408,7 +436,15 @@ int melee_vita_skin_lookup(HSD_PObj* pobj, HSD_JObj* owner, MtxPtr vmtx,
             }
         }
     }
-    skin_remember_view(pobj, owner, vmtx);
+    {
+        SkinView* v = skin_view_find(pobj, owner, 1);
+        if (v->epoch != 0u && s_epoch - v->epoch <= 2u &&
+            memcmp(v->view, vmtx, sizeof(Mtx)) == 0) {
+            s_stat_view_hits++;
+        }
+        v->epoch = s_epoch;
+        MTXCopy(vmtx, v->view);
+    }
 
     state = __atomic_load_n(&job->state, __ATOMIC_ACQUIRE);
     if (state == SKIN_PENDING) {
@@ -419,6 +455,7 @@ int melee_vita_skin_lookup(HSD_PObj* pobj, HSD_JObj* owner, MtxPtr vmtx,
         {
             /* World matrices only; the caller applies the view. */
             job->has_view = 0;
+            job->has_world_nrm = 0;
             job->count = skin_compute(pobj, owner, job->w);
             __atomic_store_n(&job->state, SKIN_DONE, __ATOMIC_RELEASE);
             s_stat_main++;
@@ -450,7 +487,8 @@ int melee_vita_skin_lookup(HSD_PObj* pobj, HSD_JObj* owner, MtxPtr vmtx,
     if (job->has_view && memcmp(job->view, vmtx, sizeof(Mtx)) == 0) {
         out->pos = (const Mtx*) job->pos;
         out->nrm = (const Mtx*) job->nrm;
-        s_stat_view_hits++;
+    } else if (job->has_world_nrm) {
+        out->world_nrm = (const Mtx*) job->nrm;
     }
     return 1;
 

@@ -1,6 +1,9 @@
 #include "mtx.h"
 
 #include <math.h>
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
 
 #include "debug.h"
 
@@ -371,21 +374,19 @@ void HSD_MtxSRT(Mtx m, Vec3* vec1, Vec3* vec2, Vec3* vec3, Vec3* vec4)
     f32 vec1y;
     f32 vec1z;
 
-    f32 sinX = sinf(vec2->x);
-    f32 cosX = cosf(vec2->x);
-    f32 sinY = sinf(vec2->y);
-    f32 cosY = cosf(vec2->y);
-    f32 sinZ = sinf(vec2->z);
-    f32 cosZ = cosf(vec2->z);
+    f32 sinX, cosX, sinY, cosY, sinZ, cosZ;
+    if (vec2->x == 0.0f) { sinX = 0.0f; cosX = 1.0f; } else { sinX = sinf(vec2->x); cosX = cosf(vec2->x); }
+    if (vec2->y == 0.0f) { sinY = 0.0f; cosY = 1.0f; } else { sinY = sinf(vec2->y); cosY = cosf(vec2->y); }
+    if (vec2->z == 0.0f) { sinZ = 0.0f; cosZ = 1.0f; } else { sinZ = sinf(vec2->z); cosZ = cosf(vec2->z); }
 
     vec1x_2 = vec1x_1 = vec1x = vec1->x;
     vec1y_2 = vec1y_1 = vec1y = vec1->y;
     vec1z_2 = vec1z_1 = vec1z = vec1->z;
 
     if (vec4 != NULL) {
-        f32 temp1 = 1.0 / vec4->x;
-        f32 temp2 = 1.0 / vec4->y;
-        f32 temp3 = 1.0 / vec4->z;
+        f32 temp1 = 1.0f / vec4->x;
+        f32 temp2 = 1.0f / vec4->y;
+        f32 temp3 = 1.0f / vec4->z;
 
         vec1y_2 *= vec4->y * temp1;
         vec1z_2 *= vec4->z * temp1;
@@ -425,7 +426,7 @@ void HSD_MtxSRTQuat(Mtx arg0, Vec3* arg1, Quaternion* arg2, Vec3* arg3,
     MTXConcat(temp, arg0, arg0);
 
     if (arg4 != NULL) {
-        MTXScale(temp, 1.0 / arg4->x, 1.0 / arg4->y, 1.0 / arg4->z);
+        MTXScale(temp, 1.0f / arg4->x, 1.0f / arg4->y, 1.0f / arg4->z);
         MTXConcat(temp, arg0, arg0);
     }
 
@@ -436,6 +437,14 @@ void HSD_MtxSRTQuat(Mtx arg0, Vec3* arg1, Quaternion* arg2, Vec3* arg3,
 /// might be a fakematch?
 void HSD_MtxScaledAdd(Mtx arg0, Mtx arg1, Mtx arg2, f32 arg3)
 {
+#ifdef __ARM_NEON
+    float32x4_t r0 = vmlaq_n_f32(vld1q_f32(arg1[0]), vld1q_f32(arg0[0]), arg3);
+    float32x4_t r1 = vmlaq_n_f32(vld1q_f32(arg1[1]), vld1q_f32(arg0[1]), arg3);
+    float32x4_t r2 = vmlaq_n_f32(vld1q_f32(arg1[2]), vld1q_f32(arg0[2]), arg3);
+    vst1q_f32(arg2[0], r0);
+    vst1q_f32(arg2[1], r1);
+    vst1q_f32(arg2[2], r2);
+#else
     f32* arr0 = (&arg0[0][0]);
     f32* arr1 = (&arg1[0][0]);
     f32* arr2 = (&arg2[0][0]);
@@ -454,6 +463,7 @@ void HSD_MtxScaledAdd(Mtx arg0, Mtx arg1, Mtx arg2, f32 arg3)
     *arr2++ = *arr1++ + (arg3 * *arr0++);
     *arr2++ = *arr1++ + (arg3 * *arr0++);
     *arr2++ = *arr1++ + (arg3 * *arr0++);
+#endif
 }
 
 void* HSD_VecAlloc(void)

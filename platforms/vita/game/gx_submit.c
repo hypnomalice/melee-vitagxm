@@ -116,12 +116,15 @@ static void wait_for_space(u32 bytes)
     }
 }
 
+#define GXS_PUBLISH_BATCH_BYTES 16384u
+
 void* gxs_alloc(GxsRun run, u32 payload_size)
 {
     u32 need, offset;
     GxsHeader* header;
     if (!s_running) return NULL;
-    gxs_publish();
+    if (s_write - s_commit >= GXS_PUBLISH_BATCH_BYTES)
+        gxs_publish();
     need = (u32) ((sizeof(GxsHeader) + payload_size + GXS_ALIGN - 1u) &
                   ~(GXS_ALIGN - 1u));
     if (need > GXS_RING_SIZE / 4u) return NULL;

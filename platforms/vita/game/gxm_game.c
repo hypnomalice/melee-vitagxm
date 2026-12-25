@@ -927,9 +927,9 @@ u32 melee_vita_gxm_render_width(void) { return s_render_width; }
 u32 melee_vita_gxm_render_height(void) { return s_render_height; }
 
 #ifdef MELEE_VITA_RUNTIME_RESOLUTION_MENU
-#define VITA_RESOLUTION_CONFIG_PATH "ux0:data/melee/resolution-settings.bin"
+#define VITA_RESOLUTION_CONFIG_PATH "ux0:data/melee/resolution-settings-vitagxm.bin"
 #define VITA_RESOLUTION_CONFIG_TEMP_PATH \
-    "ux0:data/melee/resolution-settings.tmp"
+    "ux0:data/melee/resolution-settings-vitagxm.tmp"
 #define VITA_RESOLUTION_CONFIG_MAGIC 0x31525356u
 #define VITA_RESOLUTION_CONFIG_VERSION 1u
 

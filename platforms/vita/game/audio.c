@@ -21,7 +21,7 @@
 #define VITA_ARQ_CAPACITY 128
 #define VITA_AX_RATE 32000
 #define VITA_AX_FRAME 160
-#define VITA_AUDIO_GRAIN 512
+#define VITA_AUDIO_GRAIN 256
 #define VITA_AX_FALLBACK_FRAMES 3
 
 #define AX_FORMAT_ADPCM 0
@@ -71,9 +71,11 @@ static int s_audio_port = -1;
 
 /* Audio output runs on its own thread so a slow game frame never starves
  * SceAudioOut.  The game thread still runs the AX callback and mixing (all
- * AX state stays single-threaded) and keeps a ring buffer ~100 ms ahead. */
+ * AX state stays single-threaded) and keeps a 50 ms ring cushion (1600 frames
+ * at 32 kHz), which with a 256-frame (8 ms) output grain cuts end-to-end
+ * latency from ~280 ms down to ~65 ms while still absorbing 3-frame spikes. */
 #define VITA_RING_FRAMES 16384u
-#define VITA_RING_TARGET 8000u
+#define VITA_RING_TARGET 1600u
 #define VITA_RING_MAX_RENDER 256u
 static s16 s_ring[VITA_RING_FRAMES * 2u];
 static volatile u32 s_ring_read;
@@ -191,14 +193,16 @@ static GXBool next_sample(VitaVoice* voice, s16* output)
     return GX_TRUE;
 }
 
-static void mix_voice(VitaVoice* voice, float* mix)
+static void mix_voice(VitaVoice* voice, s32* mix)
 {
     AXPB* pb = &voice->voice.pb;
     const u32 ratio = pair(pb->src.ratioHi, pb->src.ratioLo);
     s32 volume = pb->ve.currentVolume;
     const s32 delta = pb->ve.currentDelta;
-    const float left = pb->mix.vL / 32767.0f;
-    const float right = pb->mix.vR / 32767.0f;
+    const s32 left = pb->mix.vL;
+    const s32 right = pb->mix.vR;
+    const GXBool audible = (left != 0 || right != 0) &&
+                           (volume != 0 || delta != 0);
     u32 sample;
     for (sample = 0; sample < VITA_AX_FRAME; ++sample) {
         voice->fraction += ratio;
@@ -215,12 +219,14 @@ static void mix_voice(VitaVoice* voice, float* mix)
             voice->current_sample = decoded;
             voice->fraction -= 0x10000u;
         }
-        const float phase = voice->fraction * (1.0f / 65536.0f);
-        const float value = ((float) voice->previous_sample + phase *
-            (float) (voice->current_sample - voice->previous_sample)) *
-            (1.0f / 32768.0f) * ((float) volume / 32767.0f);
-        mix[sample * 2u] += value * left;
-        mix[sample * 2u + 1u] += value * right;
+        if (audible && volume > 0) {
+            const s32 prev = voice->previous_sample;
+            const s32 diff = (s32) voice->current_sample - prev;
+            const s32 interp = prev + ((diff * (s32) (voice->fraction >> 1)) >> 15);
+            const s32 scaled = (interp * volume) >> 15;
+            mix[sample * 2u] += (scaled * left) >> 15;
+            mix[sample * 2u + 1u] += (scaled * right) >> 15;
+        }
         volume += delta;
         if (volume < 0) volume = 0;
         else if (volume > 32767) volume = 32767;
@@ -233,8 +239,9 @@ static void mix_voice(VitaVoice* voice, float* mix)
 static void render_audio_frame(s16* output)
 {
     static GXBool logged_running_voice;
-    float mix[VITA_AX_FRAME * 2] = { 0 };
+    s32 mix[VITA_AX_FRAME * 2];
     u32 i;
+    memset(mix, 0, sizeof(mix));
     if (s_ax_callback != NULL) s_ax_callback();
     for (i = 0; i < VITA_AX_VOICES; ++i) {
         if (s_voices[i].used && s_voices[i].voice.pb.state != 0) {
@@ -251,9 +258,9 @@ static void render_audio_frame(s16* output)
         }
     }
     for (i = 0; i < VITA_AX_FRAME * 2u; ++i) {
-        float value = mix[i] * 32767.0f;
-        output[i] = value > 32767.0f ? 32767 :
-                    value < -32768.0f ? -32768 : (s16) value;
+        const s32 value = mix[i];
+        output[i] = value > 32767 ? 32767 :
+                    value < -32768 ? -32768 : (s16) value;
     }
 }
 
@@ -550,6 +557,11 @@ void melee_vita_audio_flush(void)
     __atomic_store_n(&s_audio_flush_requested, 1, __ATOMIC_RELEASE);
     while (__atomic_load_n(&s_audio_flush_requested, __ATOMIC_ACQUIRE) != 0)
         sceKernelDelayThread(100u);
+}
+
+u32 melee_vita_audio_underrun_count(void)
+{
+    return __atomic_load_n(&s_audio_underruns, __ATOMIC_ACQUIRE);
 }
 
 void melee_vita_audio_shutdown(void)

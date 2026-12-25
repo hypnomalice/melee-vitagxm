@@ -1185,11 +1185,41 @@ static void SetupEnvelopeModelMtx(HSD_PObj* pobj, Mtx vmtx, Mtx pmtx,
     flags = GetSetupFlags(jobj, rendermode);
 #ifdef MELEE_VITA_SKIN_JOBS
     {
-        /* World matrices blended ahead of time (core 2); only the view
-         * matrix and the normal matrix remain per draw. */
+        /* World matrices (and world inverse-transpose normals on moving
+         * cameras) are blended ahead of time on core 1. */
         Mtx scratch[10];
         MeleeVitaSkinResult skin;
         if (melee_vita_skin_lookup(pobj, jobj, vmtx, &skin, scratch)) {
+            int rigid_view = 0;
+            if (skin.pos == NULL && skin.world_nrm != NULL &&
+                (flags & SETUP_NORMAL))
+            {
+                const f32 d00 = vmtx[0][0] * vmtx[0][0] +
+                                vmtx[0][1] * vmtx[0][1] +
+                                vmtx[0][2] * vmtx[0][2];
+                const f32 d11 = vmtx[1][0] * vmtx[1][0] +
+                                vmtx[1][1] * vmtx[1][1] +
+                                vmtx[1][2] * vmtx[1][2];
+                const f32 d22 = vmtx[2][0] * vmtx[2][0] +
+                                vmtx[2][1] * vmtx[2][1] +
+                                vmtx[2][2] * vmtx[2][2];
+                const f32 d01 = vmtx[0][0] * vmtx[1][0] +
+                                vmtx[0][1] * vmtx[1][1] +
+                                vmtx[0][2] * vmtx[1][2];
+                const f32 d02 = vmtx[0][0] * vmtx[2][0] +
+                                vmtx[0][1] * vmtx[2][1] +
+                                vmtx[0][2] * vmtx[2][2];
+                const f32 d12 = vmtx[1][0] * vmtx[2][0] +
+                                vmtx[1][1] * vmtx[2][1] +
+                                vmtx[1][2] * vmtx[2][2];
+                rigid_view =
+                    fabsf_bitwise(d00 - 1.0f) < 1e-3f &&
+                    fabsf_bitwise(d11 - 1.0f) < 1e-3f &&
+                    fabsf_bitwise(d22 - 1.0f) < 1e-3f &&
+                    fabsf_bitwise(d01) < 1e-3f &&
+                    fabsf_bitwise(d02) < 1e-3f &&
+                    fabsf_bitwise(d12) < 1e-3f;
+            }
             for (MtxIdx = 0; MtxIdx < skin.count; MtxIdx++) {
                 Mtx tmp;
                 MtxPtr nrm = mtx;
@@ -1202,7 +1232,16 @@ static void SetupEnvelopeModelMtx(HSD_PObj* pobj, Mtx vmtx, Mtx pmtx,
                     MTXConcat(vmtx, (MtxPtr) skin.world[MtxIdx], tmp);
                     GXLoadPosMtxImm(tmp, mtx_no);
                     if (flags & SETUP_NORMAL) {
-                        HSD_MtxInverseTranspose(tmp, mtx);
+                        if (rigid_view) {
+                            /* (R_v * W)^-T = R_v * W^-T for orthonormal R_v. */
+                            MTXConcat(vmtx, (MtxPtr) skin.world_nrm[MtxIdx],
+                                      mtx);
+                            mtx[0][3] = 0.0f;
+                            mtx[1][3] = 0.0f;
+                            mtx[2][3] = 0.0f;
+                        } else {
+                            HSD_MtxInverseTranspose(tmp, mtx);
+                        }
                     }
                 }
                 if (flags & SETUP_NORMAL) {

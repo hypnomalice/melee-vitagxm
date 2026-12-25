@@ -18,15 +18,17 @@ void melee_vita_skin_begin_frame(void);
 void melee_vita_skin_end_frame(void);
 typedef struct MeleeVitaSkinResult {
     int count;
-    const Mtx* world; /* blended envelope matrices (model space) */
-    const Mtx* pos;   /* view * world, or NULL if the view was not predicted */
-    const Mtx* nrm;   /* inverse transpose of pos (valid with pos) */
+    const Mtx* world;     /* blended envelope matrices (model space) */
+    const Mtx* world_nrm; /* inverse transpose of world (valid when pos == NULL) */
+    const Mtx* pos;       /* view * world, or NULL if the view was not predicted */
+    const Mtx* nrm;       /* inverse transpose of pos (valid with pos) */
 } MeleeVitaSkinResult;
 
 /* Returns 1 with the pobj's envelope matrices in *out, or 0 if the caller
  * must use the original path.  scratch holds SKIN_MAX_MTX (10) matrices. */
 int melee_vita_skin_lookup(HSD_PObj* pobj, HSD_JObj* owner, MtxPtr vmtx,
                            MeleeVitaSkinResult* out, Mtx* scratch);
+void melee_vita_skin_take_stats(u32* hits, u32* main_c, u32* fallback);
 #endif
 
 #endif

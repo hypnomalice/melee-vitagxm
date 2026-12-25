@@ -49,12 +49,17 @@ void VIWaitForRetrace(void)
 {
     const u64 wait_start = sceKernelGetProcessTimeWide();
     {
-        /* Game timing comes from the OS alarm pad sampler, not from VI.  Only
-         * block for vblank when the frame finished early; a late frame would
-         * otherwise lose most of another refresh (25 ms becomes 33 ms). */
-        static u64 last_retrace_us;
-        if (wait_start - last_retrace_us < 16000u) sceDisplayWaitVblankStart();
-        last_retrace_us = sceKernelGetProcessTimeWide();
+        /* Sync cleanly to the hardware vblank counter: if the frame finished
+         * within the current 59.94 Hz refresh period, wait for the next vblank
+         * edge.  If the frame already crossed a vblank (late frame), do not
+         * sleep for another full refresh (so a 20 ms frame doesn't become
+         * 33 ms).  Using sceDisplayGetVcount() avoids the 16.0 ms phase-drift
+         * judder that happened with wall-clock heuristics. */
+        static int last_vcount = -1;
+        const int vcount = sceDisplayGetVcount();
+        if (last_vcount < 0 || vcount == last_vcount)
+            sceDisplayWaitVblankStart();
+        last_vcount = sceDisplayGetVcount();
     }
     g_melee_vita_vi_wait_us += sceKernelGetProcessTimeWide() - wait_start;
     ++g_melee_vita_vi_calls;
